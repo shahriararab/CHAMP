@@ -1,0 +1,49 @@
+{
+  "channels": [
+    "beta",
+    "hydro",
+    "charge",
+    "qn",
+    "lowcx",
+    "cons",
+    "pssm_beta",
+    "pssm_qn"
+  ],
+  "mean": {
+    "beta": 0.085,
+    "hydro": -0.4614,
+    "charge": -0.0125,
+    "qn": 0.1049,
+    "lowcx": 0.5371,
+    "cons": 2.3023,
+    "pssm_beta": 0.0857,
+    "pssm_qn": 0.1033
+  },
+  "std": {
+    "beta": 0.2046,
+    "hydro": 1.3603,
+    "charge": 0.2121,
+    "qn": 0.1546,
+    "lowcx": 0.0847,
+    "cons": 0.8259,
+    "pssm_beta": 0.1618,
+    "pssm_qn": 0.1081
+  },
+  "coef": {
+    "beta": 0.2187,
+    "hydro": 0.1588,
+    "charge": 0.0777,
+    "qn": 0.0385,
+    "lowcx": 0.0227,
+    "cons": 0.6721,
+    "pssm_beta": 0.0263,
+    "pssm_qn": 0.5205
+  },
+  "intercept": -0.3543,
+  "threshold": 0.76,
+  "threshold_mcc_full_data": 0.2551,
+  "fit_on": "AmyPro + CPAD-APR residues (class-balanced), UniRef50 MMseqs profiles",
+  "n_proteins": 398,
+  "n_residues": 173723,
+  "note": "full-data production refit; out-of-fold validation is in level3.py / level4_headtohead.py, not here (same convention as chamfinder_v2.py's shipped v2 combiner)"
+}
