@@ -12,11 +12,32 @@ single combined score hides which regime a segment belongs to:
 | track | predicts |
 |---|---|
 | **Amyloid-fibril core** | segments forming the cross-β core of an amyloid fibril (β-propensity + hydrophobicity, fitted on WaltzDB hexapeptides) |
-| **Aggregation (prion-aware)** | general aggregation-prone regions *including* Q/N-rich prion-like domains that a pure β scale misses |
+| **Aggregation (prion-aware)** | general aggregation-prone regions in *full-length proteins*, including Q/N-rich prion-like domains that a pure β scale misses — fitted on AmyPro/CPAD-APR; **not validated on short peptides, see below** |
 | **Classic β propensity** | the original single-scale extended-structure propensity, kept for continuity |
 | **Evolutionary (UniRef50)** | adds a UniRef50 evolutionary profile (conservation + profile-averaged β/Q-N) — see below for its coverage limit |
 
 Each track has its own calibrated threshold and its own region list.
+
+### The aggregation (prion-aware) track is tuned for full proteins, not peptides
+
+Its label says "general," but that only holds at the length it was fitted at.
+The 5-channel combiner is fit on **full-length** AmyPro/CPAD-APR proteins (the
+APR/prion regime), and its single largest weight is Q/N richness — a signal
+that is protein-level context, not a peptide-scale one. Measured directly from
+the shipped coefficients with zero refitting (`benchmark/LEVEL5_FIXED_MODEL.md`,
+`level5_fixed_model.py`, scored via `chamfinder_v2.py`'s own functions):
+
+| dataset | this track, as shipped | raw β propensity (zero fitted parameters) |
+|---|---|---|
+| WaltzDB (peptides) | **AUC 0.54** | AUC 0.83 |
+
+On a short peptide this track is worse than the single-scale β track it was
+meant to complement — submit `KLVFFA` and the amyloid-fibril-core track calls
+the VFF core while this one stays silent across the whole sequence, which reads
+as "amyloid core but not generally aggregation-prone." That reading is
+backwards: this track simply does not apply at peptide length. **For a peptide
+or hexapeptide, read the amyloid-fibril-core track; use this one for full-length
+protein sequences.**
 
 ### The evolutionary track only covers 323 sequences, by design
 

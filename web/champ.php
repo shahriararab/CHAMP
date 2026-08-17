@@ -121,7 +121,16 @@ const TRACKS = [
         'region' => 'v2_regions',
         'thresh' => 'v2_threshold',
         'colour' => '#0072b2',   // Okabe-Ito blue
-        'blurb'  => 'General aggregation-prone regions, including Q/N-rich prion-like domains that a pure β scale misses. Combines β, hydrophobicity, charge, Q/N and low-complexity.',
+        // Domain of validity stated explicitly because it is NARROWER than the
+        // label suggests: fitted on full-length AmyPro/CPAD-APR proteins, this
+        // track is worse than the raw β scale on short peptides (AUC 0.54 vs
+        // 0.83 on WaltzDB — see benchmark/LEVEL5_FIXED_MODEL.md) because its
+        // largest weight is Q/N richness, which is anti-signal at peptide
+        // length. Without this sentence, a peptide submission shows the
+        // amyloid-fibril-core track firing and this one silent, which reads as
+        // "amyloid core but not generally aggregation-prone" -- the opposite of
+        // what is true (this track simply does not apply at that length).
+        'blurb'  => 'General aggregation-prone regions in full-length proteins, including Q/N-rich prion-like domains that a pure β scale misses. Fitted on AmyPro/CPAD-APR (protein-level APR/prion regime) — for a short peptide or hexapeptide, use the amyloid-fibril-core track above instead; this one is not validated at that length and can under-call it.',
     ],
     'beta' => [
         'label'  => 'Classic β propensity',
