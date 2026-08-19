@@ -679,6 +679,21 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
  .ttabs button.empty .cnt{background:#eef3f7}
  .tpanel{border:1px solid var(--pt-line);border-top:0;border-radius:0 0 10px 10px;padding:18px}
  details summary{cursor:pointer;color:var(--pt-blue);font-size:13.5px;font-weight:600}
+
+ /* Collapsed form of the reference card, used only on a result page: there the
+    section sits above the numbers the user came for, so it opens closed and is
+    reduced to a header row. The summary is styled to read exactly like the
+    .card h2 it replaces, so folding does not change the page's heading rhythm.
+    list-style:none + ::-webkit-details-marker kills the native triangle; the
+    chevron below is drawn instead so it can sit on the right and rotate. */
+ details.fold > summary{list-style:none;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:12px;color:var(--pt-ink);font-size:16px;font-weight:700}
+ details.fold > summary::-webkit-details-marker{display:none}
+ details.fold > summary::after{content:"";flex:0 0 auto;width:8px;height:8px;border-right:2px solid var(--pt-muted);border-bottom:2px solid var(--pt-muted);transform:rotate(45deg) translate(-2px,-2px);transition:transform .15s}
+ details.fold[open] > summary::after{transform:rotate(-135deg) translate(-2px,-2px)}
+ details.fold > summary:hover{color:var(--pt-blue)}
+ details.fold > summary:hover::after{border-color:var(--pt-blue)}
+ details.fold > summary .hint{font-size:12.5px;font-weight:500;color:var(--pt-muted);margin-left:auto;padding-right:4px}
+ details.fold[open] > summary{margin-bottom:16px}
  footer.pt-footer{background:var(--pt-navy);color:#cfe0ee;padding:52px 0 26px;margin-top:44px;width:100%}
  .pt-foot-inner{max-width:1120px;margin:0 auto;padding:0 24px}
  .pt-foot-grid{display:grid;grid-template-columns:1.7fr 1fr 1fr;gap:40px;margin-bottom:36px}
@@ -792,8 +807,17 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
 </form>
 <?php endif; ?>
 
+<?php /* On a result page this is reference material sitting above the numbers
+         the user came for, so it collapses to a single header row. On the form
+         page there is nothing to get in the way of, so it stays open and keeps
+         its <h2>. The body is written once and only the wrapper differs. */ ?>
 <div class="card">
+<?php if ($data): ?>
+  <details class="fold">
+    <summary>What each track predicts<span class="hint">reference</span></summary>
+<?php else: ?>
   <h2>What each track predicts</h2>
+<?php endif; ?>
   <div class="legend">
     <?php foreach (TRACKS as $k => $t): ?>
       <div style="border-color:<?= $h($t['colour']) ?>">
@@ -811,6 +835,9 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
     input, not just a sequence. Sequence-only scores are mathematically capped at AUC 0.5 on that task. A
     structure-aware tab is planned; the tracks above are all sequence-based.</p>
   </details>
+<?php if ($data): ?>
+  </details>
+<?php endif; ?>
 </div>
 
 <?php if ($data): ?>
