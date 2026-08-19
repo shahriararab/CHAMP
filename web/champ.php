@@ -650,7 +650,13 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
  tbody tr:hover{background:var(--pt-soft)}
  .mono{font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace}
 
- .legend{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:16px}
+ /* One row, one column per track, however many TRACKS declares. auto-fit with
+    a 290px floor used to fit only three columns in the 1022px card and wrapped
+    the fourth onto its own line. minmax(0,1fr) rather than 1fr: a long unbroken
+    token in a blurb would otherwise push its column past its share and overflow
+    the card. Two breakpoints below, because four columns of prose stop being
+    readable well before the phone width the rest of the page breaks at. */
+ .legend{display:grid;grid-template-columns:repeat(<?= count(TRACKS) ?>,minmax(0,1fr));gap:16px}
  .legend div{border-left:3px solid;padding:4px 0 4px 12px}
  .legend b{display:block;font-size:14px;margin-bottom:3px}
  .legend span{color:var(--pt-muted);font-size:13px;line-height:1.5}
@@ -685,6 +691,9 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
  .pt-foot-bottom p{font-size:12.5px;color:#9db8d0;margin:0}
  .pt-foot-bottom a{color:#9db8d0;text-decoration:underline;text-underline-offset:2px}
  .pt-foot-bottom a:hover{color:var(--pt-cyan-light)}
+
+ @media (max-width:1040px){ .legend{grid-template-columns:repeat(2,minmax(0,1fr))} }
+ @media (max-width:620px){ .legend{grid-template-columns:1fr} }
 
  @media (max-width:820px){
    .hero{flex-direction:column;align-items:flex-start;gap:14px}
