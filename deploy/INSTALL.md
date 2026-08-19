@@ -169,8 +169,23 @@ extra nginx rule is needed. Each job gets a CSPRNG-named subdirectory, mode 0750
 
 ```bash
 sudo install -d -m 755 /var/www/proteus-cmm/champ
-sudo install -m 644 web/champ.php /var/www/proteus-cmm/champ/champ.php
+sudo install -m 644 web/champ.php          /var/www/proteus-cmm/champ/champ.php
+sudo install -m 644 web/chart.umd.min.js   /var/www/proteus-cmm/champ/chart.umd.min.js
+sudo install -m 644 web/champ_logo.png     /var/www/proteus-cmm/champ/champ_logo.png
 ```
+
+Both static files are required. `chart.umd.min.js` is Chart.js 4.4.1, vendored
+here instead of fetched from cdnjs: a CDN fetch tells a third party the IP of
+everyone who views a result, and if cdnjs is unreachable the browser drops the
+script silently, leaving an empty plot with no error anywhere on the page. The
+file is byte-identical to the cdnjs build (its SHA-512 was checked against the
+`integrity=` value before installing), so `integrity`/`crossorigin` are dropped
+as meaningless same-origin.
+
+Both `<script src>` and the hero `<img src>` are root-absolute (`/champ/...`).
+The canonical URL is `/champ` with **no** trailing slash, so a relative path
+resolves against the parent and requests `/chart.umd.min.js`, which 404s and
+leaves the plot silently empty: the exact failure the vendoring prevents.
 
 Paths are overridable by environment variable (`CHAMP_JOBS_DIR`, `CHAMP_CORE`,
 `CHAMP_PYTHON`, and for the optional evolutionary track, `CHAMP_EVO_CORE` /
@@ -179,6 +194,12 @@ edit is required for a standard install. `CHAMP_EVO_CORE` defaults to
 `/opt/champ/champ_evolutionary.py` — if step 1b was skipped, that file simply
 does not exist, `proc_open()` fails to start it, and `run_evo_core()` treats that
 the same as any other failure: `evolutionary_available = false`, not an error.
+
+The page also carries the PROTEUS site chrome (masthead, footer, sign-in state)
+and links `/proteus_logo.png`, `/favicon.ico` and `/api/whoami.php` at the site
+root. All three are optional: a missing `whoami.php` just leaves the header's
+sign-in links at their static defaults, since the `fetch()` failure is caught and
+ignored. On a host that is not PROTEUS, replace the `header`/`footer` blocks.
 
 `job_registry.php` (one directory up) is **optional**: if it is absent, CHAMP
 defines no-op `record_user_job()` / `update_user_job_status()` and runs

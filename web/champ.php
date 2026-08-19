@@ -137,7 +137,7 @@ const TRACKS = [
         'region' => 'evolutionary_regions',
         'thresh' => 'evolutionary_threshold',
         'colour' => '#cc79a7',   // Okabe-Ito reddish purple
-        'blurb'  => 'Adds a UniRef50 evolutionary profile (conservation + profile-averaged β/Q-N) to the five physicochemical channels. Only available for the 323 sequences used in the CHAMP benchmark — a live search against UniRef50 takes minutes, not seconds, so it cannot run per-request for an arbitrary sequence yet.',
+        'blurb'  => 'Adds a UniRef50 evolutionary profile (conservation + profile-averaged β/Q-N) to the five physicochemical channels. Only available for the 323 sequences used in the CHAMP benchmark: a live search against UniRef50 takes minutes, not seconds, so it cannot run per-request for an arbitrary sequence yet.',
     ],
 ];
 
@@ -176,7 +176,7 @@ function parse_sequence(string $raw, ?string &$label): string {
         $body[] = $line;
     }
     if (count($headers) > 1) {
-        throw new RuntimeException('That looks like a multi-sequence FASTA file. CHAMP analyses one sequence per run — please submit a single record.');
+        throw new RuntimeException('That looks like a multi-sequence FASTA file. CHAMP analyses one sequence per run, so please submit a single record.');
     }
     if ($headers) $label = clip_utf8($headers[0], 120);
 
@@ -187,7 +187,7 @@ function parse_sequence(string $raw, ?string &$label): string {
 
     if ($seq === '') throw new RuntimeException('No sequence was found in what you submitted.');
     if (strpbrk($seq, '-.') !== false) {
-        throw new RuntimeException('That sequence contains alignment gaps ("-" or "."). Please submit an ungapped sequence — removing the gaps here would renumber every residue after them.');
+        throw new RuntimeException('That sequence contains alignment gaps ("-" or "."). Please submit an ungapped sequence, because removing the gaps here would renumber every residue after them.');
     }
     if (preg_match('/[^ACDEFGHIKLMNPQRSTVWY]/', $seq, $m)) {
         $ch = $m[0];
@@ -402,7 +402,7 @@ if (isset($_GET['dl'], $_GET['job'])) {
         $d['champ_region_filter'] = [
             'min_region_len'  => $filt[array_key_first($filt)]['min_len'],
             'rule'            => 'max(window, CHAMP_MIN_REGION_LEN); runs shorter than this are short_run, not segments',
-            'applied_in'      => 'web layer only — chamfinder_v2.py output is unmodified',
+            'applied_in'      => 'web layer only; chamfinder_v2.py output is unmodified',
             'tracks'          => array_map(fn($f) => ['segments' => $f['kept'], 'short_runs' => $f['dropped']], $filt),
         ];
         echo json_encode($d, JSON_UNESCAPED_SLASHES);
@@ -542,13 +542,28 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CHAMP — CHameleon · Amyloid · Misfolding · Prion</title>
-<!-- SRI hash verified against the file cdnjs actually serves. A wrong integrity
-     value makes the browser refuse the script SILENTLY, which shows up as an
-     empty plot with no error anywhere in the page. -->
-<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"
-        integrity="sha512-CQBWl4fJHWbryGE+Pc7UAxWMUMNMWzWxF4SQo9CgkJIN1kx6djDQZjh3Y8SZ1d+6I+1zze6Z7kHXO7q3UyZAWw=="
-        crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+<title>CHAMP: CHameleon · Amyloid · Misfolding · Prion</title>
+<!-- PROTEUS LOCAL DELTA: site-wide favicon, same as evomut.php. Root-absolute,
+     because /champ has no trailing slash and a relative href would resolve
+     against the parent. -->
+<link rel="icon" href="/favicon.ico" sizes="any" />
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+<!-- PROTEUS LOCAL DELTA from upstream CHAMP: Chart.js is served from this host
+     instead of cdnjs. The vendored chart.umd.min.js is byte-identical to the
+     cdnjs file (its SHA-512 was checked against the integrity= value upstream
+     ships before installing), so this is the same code, just not fetched from a
+     third party. Two reasons: a CDN fetch tells Cloudflare the IP of everyone who
+     views a result, and if cdnjs is unreachable the browser drops the script
+     SILENTLY, leaving an empty plot with no error anywhere in the page. Serving
+     it locally makes that failure mode impossible. /chamfinder is likewise
+     CDN-free. integrity/crossorigin are dropped: they are meaningless same-origin.
+     Re-apply this change after any upstream update of champ.php.
+     The src MUST be root-absolute. The canonical URL is /champ with NO trailing
+     slash, so a relative "chart.umd.min.js" resolves against the parent and
+     requests /chart.umd.min.js, which 404s and leaves the plot silently empty --
+     the exact failure this change was made to prevent. -->
+<script src="/champ/chart.umd.min.js"></script>
 <style>
  /* PROTEUS house style: same variables, font, shell and card geometry as
     chamfinder.php, so the two tools read as one product family. */
@@ -559,14 +574,28 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
  body{font-family:'Inter',system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased;color:var(--pt-ink)}
  a{text-decoration:none;color:var(--pt-blue)}
 
- header.pt-header{position:sticky;top:0;z-index:50;background:var(--pt-navy);border-bottom:1px solid rgba(255,255,255,.10)}
- .pt-nav{max-width:1120px;margin:0 auto;padding:0 24px;height:66px;display:flex;align-items:center;gap:14px}
- .pt-mark{display:flex;align-items:baseline;gap:10px;color:#fff}
- .pt-mark b{font-size:22px;font-weight:800;letter-spacing:.5px}
- .pt-mark span{font-size:12.5px;color:#9db8d0;letter-spacing:.2px}
- .pt-badge{margin-left:auto;font-size:12px;font-weight:600;color:#cfe0ee;border:1px solid rgba(255,255,255,.28);padding:5px 12px;border-radius:999px}
+ /* PROTEUS LOCAL DELTA: site-standard header and footer chrome, copied from
+    evomut.php so CHAMP carries the same masthead, nav and footer grid as the
+    rest of the portal instead of its own reduced variant. Keep these rules in
+    sync with evomut.php if the site chrome is ever restyled. */
+ header.pt-header{position:sticky;top:0;z-index:50;background:var(--pt-navy);border-bottom:1px solid rgba(255,255,255,.10);width:100%}
+ .pt-nav{max-width:1120px;margin:0 auto;padding:0 24px;height:66px;display:flex;align-items:center;justify-content:space-between}
+ .pt-brand{display:flex;align-items:center;gap:10px;flex-shrink:0}
+ .pt-brand img{height:40px;width:auto;filter:brightness(0) invert(1)}
+ .pt-tool{color:#fff;font-weight:600;font-size:16px;letter-spacing:.3px;padding-left:12px;border-left:1px solid rgba(255,255,255,.22)}
+ .pt-links{display:flex;align-items:center;gap:28px}
+ .pt-links a{font-size:14.5px;font-weight:500;color:#cfe0ee;transition:color .15s}
+ .pt-links a:hover{color:var(--pt-cyan-light)}
+ .pt-lab{display:inline-flex;align-items:center;gap:6px;font-size:13.5px;font-weight:500;color:#dbeafe;border:1px solid rgba(255,255,255,.28);background:transparent;padding:7px 14px;border-radius:999px;transition:.15s}
+ .pt-lab:hover{border-color:var(--pt-cyan);color:var(--pt-cyan-light)}
+ .pt-menu-btn{display:none;background:none;border:none;color:#cfe0ee;font-size:24px;cursor:pointer;line-height:1}
  main{max-width:1120px;margin:0 auto;padding:30px 24px 60px}
 
+ /* Logo left, copy right. The mark is kept out of the dark header, where
+    .pt-brand img forces white via a filter and the navy would swallow it. */
+ .hero{display:flex;align-items:center;gap:26px}
+ .hero-logo{width:132px;height:auto;flex:0 0 auto}
+ .hero-text{min-width:0}
  .hero h1{font-size:26px;font-weight:700;margin-bottom:8px}
  .hero p{font-size:15px;color:var(--pt-muted);line-height:1.6;max-width:760px}
  .acro{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0 0}
@@ -644,26 +673,63 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
  .ttabs button.empty .cnt{background:#eef3f7}
  .tpanel{border:1px solid var(--pt-line);border-top:0;border-radius:0 0 10px 10px;padding:18px}
  details summary{cursor:pointer;color:var(--pt-blue);font-size:13.5px;font-weight:600}
- footer.pt-footer{background:var(--pt-navy);color:#9db8d0;padding:26px 0;margin-top:44px;font-size:13px}
- .pt-footer div{max-width:1120px;margin:0 auto;padding:0 24px}
+ footer.pt-footer{background:var(--pt-navy);color:#cfe0ee;padding:52px 0 26px;margin-top:44px;width:100%}
+ .pt-foot-inner{max-width:1120px;margin:0 auto;padding:0 24px}
+ .pt-foot-grid{display:grid;grid-template-columns:1.7fr 1fr 1fr;gap:40px;margin-bottom:36px}
+ .pt-foot-brand img{height:32px;margin-bottom:15px;filter:brightness(0) invert(1)}
+ .pt-foot-brand p{font-size:13.5px;color:#9db8d0;max-width:380px;line-height:1.65}
+ .pt-foot-col h5{font-size:12.5px;font-weight:600;letter-spacing:.1em;text-transform:uppercase;color:#7fa8cc;margin-bottom:15px}
+ .pt-foot-col a{display:block;font-size:13.5px;color:#cfe0ee;margin-bottom:10px;transition:color .15s}
+ .pt-foot-col a:hover{color:var(--pt-cyan-light)}
+ .pt-foot-bottom{border-top:1px solid rgba(255,255,255,.12);padding-top:20px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}
+ .pt-foot-bottom p{font-size:12.5px;color:#9db8d0;margin:0}
+ .pt-foot-bottom a{color:#9db8d0;text-decoration:underline;text-underline-offset:2px}
+ .pt-foot-bottom a:hover{color:var(--pt-cyan-light)}
+
+ @media (max-width:820px){
+   .hero{flex-direction:column;align-items:flex-start;gap:14px}
+   .hero-logo{width:104px}
+   .pt-menu-btn{display:block}
+   .pt-links{display:none;position:absolute;top:66px;left:0;right:0;flex-direction:column;align-items:stretch;gap:4px;background:var(--pt-navy);border-bottom:1px solid rgba(255,255,255,.12);padding:14px 24px;box-shadow:0 12px 24px rgba(0,0,0,.25)}
+   .pt-links.pt-open{display:flex}
+   .pt-links a{padding:9px 2px}
+   .pt-lab{align-self:flex-start;margin-top:4px}
+   .pt-foot-grid{grid-template-columns:1fr;gap:26px}
+   .pt-foot-bottom{flex-direction:column;align-items:flex-start}
+ }
 </style>
 </head>
 <body>
 <header class="pt-header">
   <div class="pt-nav">
-    <a class="pt-mark" href="?"><b>CHAMP</b><span>CHameleon · Amyloid · Misfolding · Prion</span></a>
-    <span class="pt-badge">sequence predictor</span>
+    <div class="pt-brand">
+      <a href="/" title="PROTEUS home"><img src="/proteus_logo.png" alt="PROTEUS" /></a>
+      <a class="pt-tool" href="/champ" title="CHAMP">CHAMP</a>
+    </div>
+    <button class="pt-menu-btn" aria-label="Menu" onclick="document.getElementById('ptNav').classList.toggle('pt-open')">&#9776;</button>
+    <nav class="pt-links" id="ptNav">
+      <a href="/#about">About</a>
+      <a href="/#tools">Tools &amp; Databases</a>
+      <a href="/#contact">Contact</a>
+      <a class="pt-lab" href="https://lewis.uga.edu/" target="_blank" rel="noopener">Lewis Lab &#8599;</a>
+      <a class="pt-lab" id="pt-nav-user" href="/user_login.php">Sign in</a>
+      <a class="pt-lab" id="pt-nav-login" href="/login.php" style="display:none">Admin Dashboard</a>
+    </nav>
   </div>
 </header>
 <main>
 
 <div class="hero">
-  <h1>Three predictions, reported separately</h1>
-  <p>CHAMP scores a protein sequence along three independent tracks. A single combined score hides
-  which regime a segment belongs to — an amyloid core and a Q/N prion-like domain are both
-  "aggregation-prone", but they are not the same thing.</p>
-  <div class="acro">
-    <span><b>CHam</b>eleon</span><span><b>A</b>myloid</span><span><b>M</b>isfolding</span><span><b>P</b>rion</span>
+  <img class="hero-logo" src="/champ/champ_logo.png" alt="CHAMP logo" width="420" height="420">
+  <div class="hero-text">
+    <h1>CHAMP</h1>
+    <p>Three predictions, reported separately. CHAMP scores a protein sequence along three
+    independent tracks. A single combined score hides which regime a segment belongs to: an
+    amyloid core and a Q/N prion-like domain are both "aggregation-prone", but they are not
+    the same thing.</p>
+    <div class="acro">
+      <span><b>CH</b>ameleon</span><span><b>A</b>myloid</span><span><b>M</b>isfolding</span><span><b>P</b>rion</span>
+    </div>
   </div>
 </div>
 
@@ -727,13 +793,13 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
     <?php endforeach; ?>
   </div>
   <p class="muted" style="margin:12px 0 0">A threshold crossing is only called a <strong>segment</strong> if it spans at
-  least the smoothing window (minimum <?= MIN_REGION_LEN ?> residues) — amyloid and β cores are multi-residue, so isolated
+  least the smoothing window (minimum <?= MIN_REGION_LEN ?> residues). Amyloid and β cores are multi-residue, so isolated
   single-residue crossings are smoothing artefacts. Shorter runs are still shown, greyed, and the raw per-residue
   profile is never filtered.</p>
   <details>
     <summary>Advanced / future: structural chameleon prediction (CSSP)</summary>
     <p class="muted">Predicting <em>which</em> conformation a chameleon segment adopts requires a 3D structure as
-    input, not just a sequence — sequence-only scores are mathematically capped at AUC 0.5 on that task. A
+    input, not just a sequence. Sequence-only scores are mathematically capped at AUC 0.5 on that task. A
     structure-aware tab is planned; the tracks above are all sequence-based.</p>
   </details>
 </div>
@@ -837,7 +903,7 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
               class="<?= $nk ? '' : 'empty' ?>" aria-selected="<?= $k === $defaultTrack ? 'true' : 'false' ?>"
               <?= $unavailable ? 'title="Not available for this sequence"' : '' ?>>
         <i style="background:<?= $h($t['colour']) ?>"></i><?= $h($t['label']) ?>
-        <span class="cnt"><?= $unavailable ? '—' : $nk ?></span>
+        <span class="cnt"><?= $unavailable ? '-' : $nk ?></span>
       </button>
     <?php endforeach; ?>
   </div>
@@ -858,7 +924,7 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
             $slice = array_slice($data[$t['score']], $a - 1, $b - $a + 1);
             $peak  = $slice ? max(array_map('floatval', $slice)) : 0;
             $out .= '<tr' . ($grey ? ' style="color:#98a2ad"' : '') . '>'
-                  . '<td>' . ($grey ? '—' : $i + 1) . '</td>'
+                  . '<td>' . ($grey ? '-' : $i + 1) . '</td>'
                   . '<td>' . $a . '</td><td>' . $b . '</td><td>' . ($b - $a + 1) . '</td>'
                   . '<td>' . number_format($peak, 3) . '</td>'
                   . '<td style="font-family:ui-monospace,Menlo,monospace">'
@@ -871,14 +937,14 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
 
   <?php if ($unavailable): ?>
     <p class="muted" style="margin:6px 0 0">This track only covers the 323 sequences used in the CHAMP benchmark
-      (AmyPro + CPAD-APR) — a live evolutionary search against UniRef50 takes minutes, not seconds, so it cannot yet
+      (AmyPro + CPAD-APR). A live evolutionary search against UniRef50 takes minutes, not seconds, so it cannot yet
       run for an arbitrary submitted sequence. This particular sequence has no cached profile.</p>
   <?php elseif ($kept): ?>
     <table><?= $head ?><tbody><?= $rowsFor($kept, false) ?></tbody></table>
     <p class="muted" style="margin:8px 0 0">Positions are 1-based and inclusive.</p>
   <?php elseif ($short): ?>
     <p class="muted" style="margin:6px 0 0">No segments called. Every threshold crossing on this track was
-      shorter than <?= $minLen ?> residues — see below.</p>
+      shorter than <?= $minLen ?> residues, see below.</p>
   <?php else: ?>
     <p class="muted" style="margin:6px 0 0">No residues above the threshold for this track.</p>
   <?php endif; ?>
@@ -886,7 +952,7 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
   <?php if ($short): ?>
     <details<?= $kept ? '' : ' open' ?> style="margin-top:12px">
       <summary><?= count($short) ?> short run<?= count($short) === 1 ? '' : 's' ?> below the
-        <?= $minLen ?>-residue minimum — <strong>not</strong> called as segments</summary>
+        <?= $minLen ?>-residue minimum, <strong>not</strong> called as segments</summary>
       <p class="muted" style="margin:8px 0">These residues are above the threshold but span too few positions to be
         a core. They are listed for transparency only; the raw profile above is unfiltered.</p>
       <table><?= $head ?><tbody><?= $rowsFor($short, true) ?></tbody></table>
@@ -1019,7 +1085,7 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
   // Scoped to the submit form, and a no-op when the form is absent.
   // On a result page the form is not rendered, so #source is null; the old
   // unscoped version both threw on it AND matched the track-tab strip, which
-  // reuses the .tabs class — binding a throwing handler to every track tab.
+  // reuses the .tabs class, binding a throwing handler to every track tab.
   var form = document.getElementById('f');
   if (!form) return;
   var tabs = form.querySelectorAll('.tabs button'), src = document.getElementById('source');
@@ -1044,13 +1110,57 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
 <?php if ($data): ?>
   <div class="card" style="text-align:center">
     <a class="btn" href="?" style="display:inline-block;text-decoration:none">Analyse another sequence</a>
-    <p class="muted" style="margin:10px 0 0">This result stays reachable at its own link for 7 days —
-      bookmark the address bar if you want to come back to it.</p>
+    <p class="muted" style="margin:10px 0 0">This result stays reachable at its own link for 7 days.
+      Bookmark the address bar if you want to come back to it.</p>
   </div>
 <?php endif; ?>
 
 </main>
-<footer class="pt-footer"><div>CHAMP · sequence-based multi-track predictor.
-Results are kept for 7 days. Positions in tables and downloads are 1-based and inclusive.</div></footer>
+<footer class="pt-footer">
+  <div class="pt-foot-inner">
+    <div class="pt-foot-grid">
+      <div class="pt-foot-brand">
+        <img src="/proteus_logo.png" alt="PROTEUS" />
+        <p>CHAMP is a sequence-based multi-track predictor for amyloid-fibril cores, prion-aware
+           aggregation and beta propensity. Part of PROTEUS, supported by the Lewis Lab at the
+           University of Georgia.</p>
+      </div>
+      <div class="pt-foot-col">
+        <h5>CHAMP</h5>
+        <a href="/champ">Open CHAMP</a>
+        <a href="/chamfinder">ChamFinder (single-track)</a>
+        <a href="/#tools">All PROTEUS tools</a>
+      </div>
+      <div class="pt-foot-col">
+        <h5>Resources</h5>
+        <a href="/">PROTEUS home</a>
+        <a href="https://lewis.uga.edu/" target="_blank" rel="noopener">Lewis Lab &#8599;</a>
+        <a href="https://www.uga.edu/" target="_blank" rel="noopener">University of Georgia</a>
+      </div>
+    </div>
+    <div class="pt-foot-bottom">
+      <p>&copy; <?= date('Y') ?> PROTEUS &middot; <a href="https://lewis.uga.edu/" target="_blank" rel="noopener">Lewis Lab</a>, <a href="https://www.uga.edu/" target="_blank" rel="noopener">University of Georgia</a></p>
+      <p>Results are kept for 7 days. Positions in tables and downloads are 1-based and inclusive.</p>
+    </div>
+  </div>
+</footer>
+<script>
+/* Reflect PROTEUS researcher (user) + admin sign-in state in the header,
+   mirroring the rest of the site. Root-absolute URLs. */
+fetch('/api/whoami.php',{cache:'no-store'})
+  .then(function(r){return r.ok?r.json():Promise.reject();})
+  .then(function(w){
+    var el=document.getElementById('pt-nav-login');
+    if(el){
+      if(w.authed){el.textContent='Admin Dashboard';el.href='/admin.php';el.style.display='inline-flex';}
+      else if(w.campus){el.textContent='Admin Dashboard';el.href='/login.php';el.style.display='inline-flex';}
+    }
+    var us=document.getElementById('pt-nav-user');
+    if(us){
+      if(w.user&&w.user.name){us.textContent='My dashboard';us.href='/dashboard.php';}
+      else{us.textContent='Sign in';us.href='/user_login.php';}
+    }
+  }).catch(function(){});
+</script>
 </body>
 </html>
