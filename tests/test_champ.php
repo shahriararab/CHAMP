@@ -79,8 +79,10 @@ ok('returns all three tracks',
          $d['v2_regions'], $d['beta_profile'], $d['beta_regions']));
 ok('per-residue arrays match sequence length',
    count($d['amyloid_core_score']) === 6 && count($d['v2_score']) === 6 && count($d['beta_profile']) === 6);
-ok('KLVFFA amyloid core is the VFF segment [[3,5]]',
-   json_encode($d['amyloid_regions']) === '[[3,5]]', json_encode($d['amyloid_regions']));
+// AMY_THRESHOLD moved 0.394 -> 0.3845 in the 2026-08-20 unified recalibration,
+// so L2 now crosses as well and the raw region is [[2,5]] rather than [[3,5]].
+ok('KLVFFA amyloid core spans the LVFF core [[2,5]]',
+   json_encode($d['amyloid_regions']) === '[[2,5]]', json_encode($d['amyloid_regions']));
 
 // The core validates independently of the PHP layer: even if a bad sequence
 // reached it, it refuses rather than scoring garbage.
@@ -119,9 +121,19 @@ ok('the two artefacts are retained as short runs, not deleted',
 
 $d2 = run_core(['sequence' => 'ITWCRMRFITWHLTVSYDEA', 'window' => 5]);
 $f2 = filtered_tracks($d2);
-ok('beta track: 3-residue run filtered, 8-residue segment kept',
-   json_encode($f2['beta']['kept']) === '[[8,15]]' && json_encode($f2['beta']['dropped']) === '[[1,3]]',
+// BETA_THRESHOLD moved 0.31 -> 0.4349 (peptide calibration), so this 20-mer's
+// beta runs are all short now. It is 20 residues, i.e. above the peptide
+// boundary, so the beta track is PROFILE-ONLY here and the web layer makes no
+// calls from it at all -- filtered_tracks() still reports the raw split.
+ok('beta track: at the higher threshold every run is short',
+   $f2['beta']['kept'] === [] && count($f2['beta']['dropped']) === 4,
    json_encode($f2['beta']));
+ok('beta is profile-only above the peptide boundary',
+   track_profile_only('beta', $d2) !== null && track_unavailable('beta', $d2) === null);
+ok('beta is thresholded below the peptide boundary',
+   track_profile_only('beta', run_core(['sequence' => 'KLVFFA', 'window' => 5])) === null);
+ok('the other tracks are never profile-only',
+   track_profile_only('amyloid', $d2) === null && track_profile_only('v2', $d2) === null);
 
 // The raw per-residue profile must never be touched by the filter.
 ok('raw per-residue profile is unfiltered and full length',
@@ -186,6 +198,80 @@ ok('legacy result: evolutionary track reads as empty, not a warning',
 $csvLegacy = result_csv($legacy);
 ok('legacy result: CSV still renders with the evolutionary columns blank',
    str_contains($csvLegacy, 'evolutionary_score') && strlen($csvLegacy) > 0);
+
+echo "\ntrack_unavailable — the prion-aware track is domain-gated by length\n";
+// The v2 combiner is fitted on full-length proteins and its dominant channel
+// (Q/N) is anti-signal at peptide length, so below V2_MIN_LEN the track must be
+// withheld rather than returned. See LEVEL5_FIXED_MODEL.md: fixed v2 scores
+// AUC 0.538 on WaltzDB against 0.829 for the raw beta channel.
+$pep  = run_core(['sequence' => 'KLVFFA', 'window' => 5]);                    // 6 aa
+$prot = run_core(['sequence' => str_repeat('QQNGNQGQGG', 4), 'window' => 5]); // 40 aa
+foreach ([$pep, $prot] as &$r) $r['evolutionary_available'] = false;
+unset($r);
+
+ok('peptide: v2 track is withheld', track_unavailable('v2', $pep) !== null);
+ok('peptide: reason names the threshold and points at the amyloid track',
+   str_contains(track_unavailable('v2', $pep)['why'], (string)V2_MIN_LEN) &&
+   stripos(track_unavailable('v2', $pep)['explain'], 'amyloid-fibril-core') !== false);
+ok('peptide: gate is "not applicable", distinct from the evolutionary "not available"',
+   track_unavailable('v2', $pep)['head'] === 'Not applicable' &&
+   track_unavailable('evolutionary', $pep)['head'] === 'Not available');
+ok('peptide: the OTHER tracks stay readable',
+   track_unavailable('amyloid', $pep) === null && track_unavailable('beta', $pep) === null);
+ok('full-length protein: v2 track is readable', track_unavailable('v2', $prot) === null);
+ok('the three shipped thresholds are the 2026-08-20 recalibrated values',
+   abs((float)$d['amyloid_threshold'] - 0.3845) < 1e-9
+   && abs((float)$d['v2_threshold'] - 0.7745) < 1e-9
+   && abs((float)$d['beta_threshold'] - 0.4349) < 1e-9,
+   $d['amyloid_threshold'] . '/' . $d['v2_threshold'] . '/' . $d['beta_threshold']);
+ok('boundary: exactly V2_MIN_LEN residues is applicable',
+   track_unavailable('v2', ['n' => V2_MIN_LEN]) === null &&
+   track_unavailable('v2', ['n' => V2_MIN_LEN - 1]) !== null);
+
+// The gate lives in the web layer only: it must hide nothing from the core's
+// own output, exactly like the short-run filter.
+ok('gate hides nothing: raw v2 profile and score survive for a peptide',
+   count($pep['v2_score']) === 6 && isset($pep['peptide_v2_score']));
+ok('gate hides nothing: CSV still carries the raw v2 column for a peptide',
+   str_contains(result_csv($pep), 'v2_score'));
+// A stored job from before the gate existed has no 'n' mismatch to worry about,
+// but a malformed one might lack 'n' entirely — must not fatal.
+ok('missing n does not fatal', track_unavailable('v2', []) !== null);
+
+echo "\npeptide_mode — short inputs are scored as one peptide, not searched for segments\n";
+// At n=6, window 5, the segment floor is 5: a "segment" would have to span 83%
+// of the input, so KLVFFA's 3-residue VFF core could never be called however
+// strong it is. A peptide is the unit of prediction, not a sequence to localise
+// within -- which is also how the amyloid-core combiner was fitted (WaltzDB
+// entries carry whole-peptide labels).
+$hex   = run_core(['sequence' => 'KLVFFA', 'window' => 5]);                       // 6 aa
+$mid   = run_core(['sequence' => 'KLVFFAEDVGSNK', 'window' => 5]);                // 13 aa
+$long  = run_core(['sequence' => 'GSNKGAIIGLMVGGVVIA', 'window' => 5]);           // 18 aa
+foreach ([$hex, $mid, $long] as &$r) $r['evolutionary_available'] = false;
+unset($r);
+
+ok('hexapeptide is in peptide mode', peptide_mode($hex));
+ok('13-mer is still a peptide', peptide_mode($mid));
+ok('18-mer is scored by segments', !peptide_mode($long));
+ok('boundary matches the peptide/protein boundary the v2 gate uses',
+   peptide_mode(['n' => V2_MIN_LEN - 1, 'window' => 5]) &&
+   !peptide_mode(['n' => V2_MIN_LEN, 'window' => 5]));
+// The guard exists so a larger floor or window can never leave a sequence in
+// segment mode where a conforming segment would span most of it.
+ok('guard: a floor larger than the boundary widens peptide mode',
+   peptide_mode(['n' => V2_MIN_LEN + 2, 'window' => 7]) === (V2_MIN_LEN + 2 < max(V2_MIN_LEN, 14)));
+
+// KLVFFA is the case that motivated this: the model calls it amyloidogenic, and
+// before peptide mode the UI reported "0 segments" for it.
+$ps = peptide_score('amyloid', $hex);
+ok('KLVFFA reads as amyloidogenic at the peptide level',
+   $ps !== null && $ps > (float)$hex['amyloid_threshold'], '(score ' . $ps . ')');
+ok('peptide score equals the core\'s own peptide_*_score',
+   abs($ps - (float)$hex['peptide_amyloid_score']) < 1e-9);
+ok('a track with no peptide_*_score falls back to the profile maximum',
+   abs(peptide_score('beta', $hex) - max($hex['beta_profile'])) < 1e-9);
+ok('peptide mode hides nothing: raw regions survive',
+   $hex['amyloid_regions'] === [[2, 5]], '(LVFF core still in the core output)');
 
 printf("\n%d passed, %d failed\n", $pass, $fail);
 exit($fail === 0 ? 0 : 1);

@@ -39,8 +39,8 @@ Live instance: **https://proteus.cmm.uga.edu/chamfinder** (v1) and
 | track | predicts |
 |---|---|
 | Amyloid-fibril core | segments forming the cross-β core of an amyloid fibril |
-| Aggregation (prion-aware) | general aggregation-prone regions, including Q/N-rich prion-like domains |
-| Classic β propensity | the original single-scale extended-structure propensity |
+| Aggregation (prion-aware) | general aggregation-prone regions in **full-length proteins**, including Q/N-rich prion-like domains; withheld below 15 residues |
+| Classic β propensity | the original single-scale extended-structure propensity; thresholded below 15 residues only, reported as a profile above |
 | Evolutionary (UniRef50) | adds a UniRef50 conservation profile — **only for the 323 sequences in the CHAMP benchmark**; a live search costs minutes, not seconds, so it can't run per-request for an arbitrary sequence yet |
 
 Full details, architecture, and the security model: [web/README-CHAMP.md](web/README-CHAMP.md).

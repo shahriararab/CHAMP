@@ -78,6 +78,130 @@ function min_region_len(int $window): int {
     return max($window, MIN_REGION_LEN);
 }
 
+/* Minimum sequence length at which the prion-aware (v2) track is meaningful.
+   The v2 combiner is fitted on FULL-LENGTH AmyPro/CPAD-APR proteins and its
+   largest weight, by a factor of three, is on Q/N richness -- which is not
+   merely uninformative at peptide length but active ANTI-signal: Q/N alone
+   scores AUC 0.374 on WaltzDB hexapeptides, and the combined fixed v2 score
+   scores 0.538 there against 0.829 for the raw beta channel and 0.832 for the
+   amyloid-fibril-core track (benchmark/LEVEL5_FIXED_MODEL.md).
+   So below this length the track is reported as NOT APPLICABLE rather than as a
+   number that is worse than the single scale it was meant to improve on.
+   Without the gate, a hexapeptide submission shows the amyloid-fibril-core track
+   firing and this one silent, which reads as "amyloid core but not generally
+   aggregation-prone" -- the opposite of what is true.
+   Like MIN_REGION_LEN this lives ENTIRELY in the web layer: chamfinder_v2.py is
+   unmodified, its raw profile and regions are still stored and still served in
+   the CSV and JSON downloads, and the gate is recorded there as explicit
+   metadata rather than by deleting anything. */
+define('V2_MIN_LEN', max(1, (int)(getenv('CHAMP_V2_MIN_LEN') ?: 15)));
+
+/* Tracks whose PROFILE is meaningful but whose THRESHOLDED reading is not, at
+   this length. Distinct from track_unavailable(): there the track has nothing to
+   say and is dropped from the chart entirely; here the curve is still drawn and
+   still downloadable, and only the segment calls are withheld.
+
+   The beta track is the case. Its threshold is calibrated on WaltzDB peptides
+   (held-out MCC 0.491). At residue level in full-length proteins the same scale
+   scores AUC 0.498 on AmyPro and 0.520 on CPAD-APR -- chance -- so there is no
+   threshold to calibrate: forcing an MCC optimum on residue data sends every
+   fold to 0.9058 with recall 0.003, which is a calibration failure rather than a
+   calibration result. Rather than transport a peptide-calibrated decision
+   boundary onto a task where the scale has no discriminative power, CHAMP
+   reports the beta profile above the peptide boundary as a descriptive sequence
+   property and makes no calls from it. */
+function track_profile_only(string $key, array $d): ?array {
+    if ($key === 'beta' && (int)($d['n'] ?? 0) >= V2_MIN_LEN) {
+        return [
+            'head'    => 'Profile only',
+            'why'     => 'no calibrated threshold above ' . (V2_MIN_LEN - 1) . ' residues',
+            'explain' => 'The β threshold is calibrated on peptides. On full-length '
+                       . 'proteins this scale separates annotated aggregation-prone '
+                       . 'residues at close to chance (AUC 0.50-0.52), so no threshold '
+                       . 'can be calibrated for it here and none is applied. The curve '
+                       . 'is still shown and the raw values are in the CSV and JSON '
+                       . 'downloads - read it as a descriptive propensity along the '
+                       . 'sequence, not as a set of predictions.',
+        ];
+    }
+    return null;
+}
+
+/* Why a track cannot be read for this sequence, or null if it can.
+   Two tracks can be inapplicable, for genuinely different reasons -- the
+   evolutionary track for lack of COVERAGE, the v2 track because the sequence is
+   outside its fitted DOMAIN -- so the reason travels with the answer instead of
+   being re-derived (and mis-stated) at each of the five places that render it. */
+function track_unavailable(string $key, array $d): ?array {
+    if ($key === 'evolutionary' && empty($d['evolutionary_available'])) {
+        return [
+            'head'    => 'Not available',
+            'why'     => 'no cached UniRef50 profile for this sequence',
+            'explain' => 'This track only covers the 323 sequences used in the CHAMP benchmark '
+                       . '(AmyPro + CPAD-APR). A live evolutionary search against UniRef50 takes '
+                       . 'minutes, not seconds, so it cannot yet run for an arbitrary submitted '
+                       . 'sequence. This particular sequence has no cached profile.',
+        ];
+    }
+    if ($key === 'v2' && (int)($d['n'] ?? 0) < V2_MIN_LEN) {
+        return [
+            'head'    => 'Not applicable',
+            'why'     => 'below ' . V2_MIN_LEN . ' residues, read the amyloid-fibril-core track instead',
+            'explain' => 'This track is fitted on full-length proteins and is not validated at peptide '
+                       . 'length. Its dominant channel is Q/N richness, which is anti-correlated with '
+                       . 'amyloid propensity in short peptides, so at ' . V2_MIN_LEN . ' residues or '
+                       . 'fewer it scores worse than the plain β scale and would under-call a genuine '
+                       . 'amyloid core. For a peptide, read the amyloid-fibril-core track. The raw '
+                       . 'score is still in the CSV and JSON downloads.',
+        ];
+    }
+    return null;
+}
+
+/* Is this input too short for SEGMENT-level reporting to mean anything?
+
+   The floor above demands max(window, MIN_REGION_LEN) residues. On a long
+   protein that is a mild filter. On a hexapeptide it is not a filter at all --
+   it is a category error: at n=6 and window 5 a "segment" would have to span 83%
+   of the input, so the amyloid core of KLVFFA (VFF, 3 residues) can never be
+   called however strong it is, and the track reports "0 segments" for a peptide
+   the model considers amyloidogenic.
+
+   The fix is not a smaller floor. It is that a peptide is not a sequence to be
+   localised WITHIN -- it is itself the unit of prediction, and that is how the
+   model was fitted and validated: WaltzDB entries carry whole-peptide labels,
+   the amyloid-core combiner was fitted on them, and the core already emits
+   peptide_*_score = max(profile) for exactly this readout. Sub-segmenting a
+   hexapeptide is a claim the model was never validated to make.
+
+   The boundary is the same one V2_MIN_LEN already draws, and for a reason: both
+   are asking "is this input a peptide or a protein?", and it would be incoherent
+   for CHAMP to answer that twice with different numbers. The two consequences
+   differ -- the prion-aware track is withheld because it was never VALID at this
+   scale, while segment reporting is dropped because there is no RESOLUTION to
+   localise at -- but the question is one question, so it gets one answer.
+
+   Guarded from below by twice the segment floor, so that raising
+   CHAMP_MIN_REGION_LEN or the window can never leave a sequence in segment mode
+   where a conforming segment would have to span most of it. At the defaults
+   (floor 5, V2_MIN_LEN 15) the guard is inactive and the boundary is simply 15. */
+function peptide_mode(array $d): bool {
+    $n = (int)($d['n'] ?? 0);
+    return $n > 0 && $n < max(V2_MIN_LEN, 2 * min_region_len((int)($d['window'] ?? 5)));
+}
+
+/** Whole-peptide score for one track: the core's own peptide_*_score where it
+    emits one, otherwise the maximum of the per-residue profile, which is the
+    same quantity. Null when the track has no numbers at all. */
+function peptide_score(string $key, array $d): ?float {
+    if (isset($d['peptide_' . $key . '_score']) && $d['peptide_' . $key . '_score'] !== null) {
+        return (float)$d['peptide_' . $key . '_score'];
+    }
+    $prof = $d[TRACKS[$key]['score']] ?? [];
+    $vals = array_filter($prof, fn($v) => $v !== null);
+    return $vals ? (float)max($vals) : null;
+}
+
 /** Split raw regions into those long enough to be segments and those that are not. */
 function split_regions(array $regions, int $minLen): array {
     $kept = $dropped = [];
@@ -121,7 +245,16 @@ const TRACKS = [
         'region' => 'v2_regions',
         'thresh' => 'v2_threshold',
         'colour' => '#0072b2',   // Okabe-Ito blue
-        'blurb'  => 'General aggregation-prone regions, including Q/N-rich prion-like domains that a pure β scale misses. Combines β, hydrophobicity, charge, Q/N and low-complexity.',
+        // Domain of validity stated explicitly because it is NARROWER than the
+        // label suggests: fitted on full-length AmyPro/CPAD-APR proteins, this
+        // track is worse than the raw β scale on short peptides (AUC 0.54 vs
+        // 0.83 on WaltzDB — see benchmark/LEVEL5_FIXED_MODEL.md) because its
+        // largest weight is Q/N richness, which is anti-signal at peptide
+        // length. Without this sentence, a peptide submission shows the
+        // amyloid-fibril-core track firing and this one silent, which reads as
+        // "amyloid core but not generally aggregation-prone" -- the opposite of
+        // what is true (this track simply does not apply at that length).
+        'blurb'  => 'General aggregation-prone regions in full-length proteins, including Q/N-rich prion-like domains that a pure β scale misses. Fitted on AmyPro/CPAD-APR (protein-level APR/prion regime). For a short peptide or hexapeptide, use the amyloid-fibril-core track above instead. Not validated at that length and reported as not applicable below ' . V2_MIN_LEN . ' residues.',
     ],
     'beta' => [
         'label'  => 'Classic β propensity',
@@ -405,6 +538,31 @@ if (isset($_GET['dl'], $_GET['job'])) {
             'applied_in'      => 'web layer only; chamfinder_v2.py output is unmodified',
             'tracks'          => array_map(fn($f) => ['segments' => $f['kept'], 'short_runs' => $f['dropped']], $filt),
         ];
+        // Applicability is metadata too, for the same reason: a consumer must be
+        // able to see that a track was withheld and why, rather than finding a
+        // raw score in the profile and assuming it was endorsed.
+        $applic = [];
+        foreach (TRACKS as $k => $t) {
+            $u = track_unavailable($k, $d);
+            $po = $u === null ? track_profile_only($k, $d) : null;
+            if ($u !== null) {
+                $applic[$k] = ['applicable' => false, 'status' => $u['head'],
+                               'reason' => $u['why']];
+            } elseif ($po !== null) {
+                $applic[$k] = ['applicable' => true, 'thresholded' => false,
+                               'status' => $po['head'], 'reason' => $po['why']];
+            } else {
+                $applic[$k] = ['applicable' => true, 'thresholded' => true];
+            }
+        }
+        $d['champ_track_applicability'] = [
+            'peptide_mode'      => peptide_mode($d),
+            'peptide_mode_rule' => 'n < max(CHAMP_V2_MIN_LEN, 2 * max(window, CHAMP_MIN_REGION_LEN)); below this the input is scored as one peptide (peptide_*_score = max of the profile) rather than searched for segments',
+            'v2_min_len' => V2_MIN_LEN,
+            'rule'       => 'the prion-aware track is fitted on full-length proteins and is withheld below CHAMP_V2_MIN_LEN residues; its raw score is still present above',
+            'applied_in' => 'web layer only, chamfinder_v2.py output is unmodified',
+            'tracks'     => $applic,
+        ];
         echo json_encode($d, JSON_UNESCAPED_SLASHES);
     } else {
         header('Content-Type: text/csv');
@@ -650,16 +808,20 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
  tbody tr:hover{background:var(--pt-soft)}
  .mono{font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace}
 
- /* One row, one column per track, however many TRACKS declares. auto-fit with
-    a 290px floor used to fit only three columns in the 1022px card and wrapped
-    the fourth onto its own line. minmax(0,1fr) rather than 1fr: a long unbroken
-    token in a blurb would otherwise push its column past its share and overflow
-    the card. Two breakpoints below, because four columns of prose stop being
-    readable well before the phone width the rest of the page breaks at. */
- .legend{display:grid;grid-template-columns:repeat(<?= count(TRACKS) ?>,minmax(0,1fr));gap:16px}
- .legend div{border-left:3px solid;padding:4px 0 4px 12px}
- .legend b{display:block;font-size:14px;margin-bottom:3px}
- .legend span{color:var(--pt-muted);font-size:13px;line-height:1.5}
+ /* One row, one column per track, however many TRACKS declares. auto-fit with a
+    290px floor could only fit three of the four inside main's 1120px, so the
+    fourth wrapped alone and the row read as 3+1 rather than as one set of four.
+    A fixed track count instead, stepping down to 2 and then 1 as the viewport
+    narrows, because four columns of prose stop being readable well before the
+    phone width the rest of the page breaks at. minmax(0,1fr) rather than 1fr: a
+    long unbroken token in a blurb would otherwise push its column past its share
+    and overflow the card. */
+ .legend{display:grid;grid-template-columns:repeat(<?= count(TRACKS) ?>,minmax(0,1fr));gap:14px;align-items:stretch}
+ .legend div{border-left:3px solid;padding:4px 0 4px 11px;min-width:0}
+ .legend b{display:block;font-size:13.5px;margin-bottom:3px;line-height:1.35}
+ .legend span{color:var(--pt-muted);font-size:12.5px;line-height:1.5;hyphens:auto}
+ @media (max-width:1000px){ .legend{grid-template-columns:repeat(2,minmax(0,1fr));gap:16px} }
+ @media (max-width:620px){ .legend{grid-template-columns:1fr} }
 
  /* Real tab bar: the strip sits ON the panel's top edge and the active tab is
     "cut out" of that edge, so the connection between tab and content is visible
@@ -856,14 +1018,15 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
   // Tracks with real numeric data. An unavailable evolutionary track has no
   // score to chart/underline/shade-select — its explanation lives in the tab
   // panel below, not in these data-driven widgets.
-  $chartTracks = array_filter(TRACKS, fn($k) => $k !== 'evolutionary' || !empty($data['evolutionary_available']), ARRAY_FILTER_USE_KEY);
+  $chartTracks = array_filter(TRACKS, fn($k) => track_unavailable($k, $data) === null, ARRAY_FILTER_USE_KEY);
+  $peptideMode = peptide_mode($data);
 ?>
 <div class="card">
   <div class="row" style="justify-content:space-between;align-items:baseline">
     <div>
       <label style="margin:0">Result</label>
       <p class="muted" style="margin:2px 0 0">
-        <?= $data['label'] ? $h($data['label']) . ' · ' : '' ?><?= $n ?> residues · window <?= (int)$data['window'] ?>
+        <?= $data['label'] ? $h($data['label']) . ' · ' : '' ?><?= $n ?> residues · window <?= (int)$data['window'] ?><?= $peptideMode ? ' · scored as a whole peptide' : '' ?>
         <?= $data['acc'] ? ' · ' . $h($data['acc']) : '' ?>
       </p>
     </div>
@@ -875,13 +1038,25 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
 
   <div class="verdict" style="margin-top:18px">
     <?php foreach (TRACKS as $k => $t):
-      $unavailable = $k === 'evolutionary' && empty($data['evolutionary_available']);
-      $nk = $unavailable ? 0 : count($filt[$k]['kept']); ?>
+      $why  = track_unavailable($k, $data);
+      $prof = $why ? null : track_profile_only($k, $data);
+      $nk   = ($why || $prof) ? 0 : count($filt[$k]['kept']); ?>
       <div<?= $nk ? '' : ' class="none"' ?>>
         <div class="k"><i style="background:<?= $h($t['colour']) ?>"></i><?= $h($t['label']) ?></div>
-        <?php if ($unavailable): ?>
-          <b>Not available</b>
-          <div class="sub">no cached UniRef50 profile for this sequence</div>
+        <?php if ($prof): ?>
+          <b><?= $h($prof['head']) ?></b>
+          <div class="sub"><?= $h($prof['why']) ?></div>
+        <?php elseif ($why): ?>
+          <b><?= $h($why['head']) ?></b>
+          <div class="sub"><?= $h($why['why']) ?></div>
+        <?php elseif ($peptideMode):
+          $ps = peptide_score($k, $data); $th = (float)($data[$t['thresh']] ?? 0); ?>
+          <b><?= $ps === null ? '-' : ($ps > $th ? 'Above threshold' : 'Below threshold') ?></b>
+          <div class="sub">
+            <?php if ($ps !== null): ?>
+              whole-peptide score <?= number_format($ps, 3) ?> (threshold <?= number_format($th, 3) ?>)
+            <?php endif; ?>
+          </div>
         <?php else: ?>
         <b><?= $nk ?> segment<?= $nk === 1 ? '' : 's' ?></b>
         <div class="sub">
@@ -929,24 +1104,29 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
        first track showed an empty panel whenever amyloid found nothing, which
        made a page with real results elsewhere look like it had none. */
     $defaultTrack = array_key_first(TRACKS);
-    foreach (TRACKS as $k => $t) { if ($filt[$k]['kept']) { $defaultTrack = $k; break; } }
+    foreach (TRACKS as $k => $t) {
+        if ($peptideMode ? track_unavailable($k, $data) === null : (bool)$filt[$k]['kept']) { $defaultTrack = $k; break; }
+    }
   ?>
   <div class="ttabs" role="tablist" id="tracktabs">
     <?php foreach (TRACKS as $k => $t):
-      $unavailable = $k === 'evolutionary' && empty($data['evolutionary_available']);
-      $nk = $unavailable ? 0 : count($filt[$k]['kept']); ?>
+      $why  = track_unavailable($k, $data);
+      $prof = $why ? null : track_profile_only($k, $data);
+      $nk   = ($why || $prof) ? 0 : count($filt[$k]['kept']); ?>
       <button type="button" role="tab" data-track="<?= $h($k) ?>"
               class="<?= $nk ? '' : 'empty' ?>" aria-selected="<?= $k === $defaultTrack ? 'true' : 'false' ?>"
-              <?= $unavailable ? 'title="Not available for this sequence"' : '' ?>>
+              <?= $why ? 'title="' . $h($why['head'] . ': ' . $why['why']) . '"' : '' ?>>
         <i style="background:<?= $h($t['colour']) ?>"></i><?= $h($t['label']) ?>
-        <span class="cnt"><?= $unavailable ? '-' : $nk ?></span>
+        <span class="cnt"><?= ($why || $prof) ? '-' : ($peptideMode ? number_format((float)peptide_score($k, $data), 2) : $nk) ?></span>
       </button>
     <?php endforeach; ?>
   </div>
   <div class="tpanel">
 <?php foreach (TRACKS as $k => $t):
-        $unavailable = $k === 'evolutionary' && empty($data['evolutionary_available']);
-        $kept = $unavailable ? [] : $filt[$k]['kept']; $short = $unavailable ? [] : $filt[$k]['dropped']; ?>
+        $why  = track_unavailable($k, $data);
+        $prof = $why ? null : track_profile_only($k, $data);
+        $kept = ($why || $prof) ? [] : $filt[$k]['kept'];
+        $short = ($why || $prof) ? [] : $filt[$k]['dropped']; ?>
 <div class="tpane" id="tp-<?= $h($k) ?>"<?= $k === $defaultTrack ? '' : ' hidden' ?>>
   <?php
     /* Segments and short runs are rendered as two SEPARATE blocks. Mixing them in
@@ -971,10 +1151,20 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
     $head = '<thead><tr><th>#</th><th>Start</th><th>End</th><th>Length</th><th>Peak score</th><th>Sequence</th></tr></thead>';
   ?>
 
-  <?php if ($unavailable): ?>
-    <p class="muted" style="margin:6px 0 0">This track only covers the 323 sequences used in the CHAMP benchmark
-      (AmyPro + CPAD-APR). A live evolutionary search against UniRef50 takes minutes, not seconds, so it cannot yet
-      run for an arbitrary submitted sequence. This particular sequence has no cached profile.</p>
+  <?php if ($prof): ?>
+    <p class="muted" style="margin:6px 0 0"><?= $h($prof['explain']) ?></p>
+  <?php elseif ($why): ?>
+    <p class="muted" style="margin:6px 0 0"><?= $h($why['explain']) ?></p>
+  <?php elseif ($peptideMode):
+    $ps = peptide_score($k, $data); $th = (float)($data[$t['thresh']] ?? 0); ?>
+    <p style="margin:6px 0 0">Whole-peptide score <strong><?= number_format((float)$ps, 3) ?></strong>
+      against a threshold of <?= number_format($th, 3) ?>:
+      <strong><?= $ps > $th ? 'above' : 'below' ?></strong>.</p>
+    <p class="muted" style="margin:8px 0 0">At <?= $n ?> residues this input is scored as a single peptide rather
+      than searched for segments: a segment would have to span at least <?= $minLen ?> residues, so localising one
+      inside a sequence this short would claim a resolution the model does not have. This is the readout the track
+      was fitted and validated on, since WaltzDB entries carry whole-peptide labels. The per-residue profile above is
+      unchanged, and the raw regions are still in the CSV and JSON downloads.</p>
   <?php elseif ($kept): ?>
     <table><?= $head ?><tbody><?= $rowsFor($kept, false) ?></tbody></table>
     <p class="muted" style="margin:8px 0 0">Positions are 1-based and inclusive.</p>
@@ -985,7 +1175,7 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
     <p class="muted" style="margin:6px 0 0">No residues above the threshold for this track.</p>
   <?php endif; ?>
 
-  <?php if ($short): ?>
+  <?php if ($short && !$peptideMode): ?>
     <details<?= $kept ? '' : ' open' ?> style="margin-top:12px">
       <summary><?= count($short) ?> short run<?= count($short) === 1 ? '' : 's' ?> below the
         <?= $minLen ?>-residue minimum, <strong>not</strong> called as segments</summary>

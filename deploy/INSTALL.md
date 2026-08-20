@@ -195,6 +195,19 @@ edit is required for a standard install. `CHAMP_EVO_CORE` defaults to
 does not exist, `proc_open()` fails to start it, and `run_evo_core()` treats that
 the same as any other failure: `evolutionary_available = false`, not an error.
 
+Two further variables tune reporting rather than paths, and neither needs to be
+set for a standard install. `CHAMP_MIN_REGION_LEN` (default `5`) is the shortest
+run of above-threshold residues that counts as a segment rather than a short run;
+the effective floor is `max(window, CHAMP_MIN_REGION_LEN)`. `CHAMP_V2_MIN_LEN`
+(default `15`) is the peptide/protein boundary. Below it two things follow: the
+prion-aware track reads *Not applicable*, because it is fitted on full-length
+proteins and scores worse than the plain β scale on peptides; and every track
+reports a whole-peptide score rather than a segment list, because a segment
+meeting the floor would have to span most of the input. Set either to `1` to
+disable it. Both act only on presentation: `chamfinder_v2.py`'s
+raw output is stored and served unchanged either way, and both are recorded as
+metadata in the JSON download.
+
 The page also carries the PROTEUS site chrome (masthead, footer, sign-in state)
 and links `/proteus_logo.png`, `/favicon.ico` and `/api/whoami.php` at the site
 root. All three are optional: a missing `whoami.php` just leaves the header's
