@@ -278,14 +278,19 @@ const TRACKS = [
 const EXAMPLES = [
     'amyloid' => ['name' => 'Amyloid hexapeptide (Aβ core)', 'seq' => 'KLVFFA'],
     'prion'   => ['name' => 'Q/N prion-like segment',        'seq' => 'QQNGNQGQGGYQQYNPQGGYQQYNPQGGYQQ'],
-    // Rnq1, not α-synuclein. α-syn is the famous name, but at the default window
-    // it returns zero segments on ALL FOUR tracks, so the one example that was
-    // meant to show a whole protein showed an empty report. Rnq1 ([PIN+], the
-    // yeast prion) fills the prion-aware track (8 segments) and the evolutionary
-    // one (12), which is also the contrast the page's opening paragraph claims:
-    // a Q/N prion-like domain is not an amyloid core. It is one of the 323
-    // sequences with a cached UniRef50 profile, which is what the evolutionary
-    // track needs, and only 136 of those produce any segment at all.
+    // Two whole proteins, on purpose, because they fail differently and a reader
+    // who only ever sees one of them draws the wrong conclusion from it.
+    // α-synuclein is the canonical amyloid name and returns zero segments on all
+    // four tracks at the default window: a real negative, worth showing, but on
+    // its own it reads as a broken page rather than as a quiet one. Rnq1 ([PIN+],
+    // the yeast prion) fills the prion-aware track (8 segments) and the
+    // evolutionary one (12), and demonstrates the contrast the opening paragraph
+    // claims: a Q/N prion-like domain is not an amyloid core. Both are among the
+    // 323 sequences carrying a cached UniRef50 profile, which the evolutionary
+    // track requires; only 136 of those produce any segment at all, so keep that
+    // property in mind before swapping either one out.
+    'synuclein' => ['name' => 'Human α-synuclein (140 aa)',
+                  'seq'  => 'MDVFMKGLSKAKEGVVAAAEKTKQGVAEAAGKTKEGVLYVGSKTKEGVVHGVATVAEKTKEQVTNVGGAVVTGVTAVAQKTVEGAGSIAAATGFVKKDQLGKNEEGAPQEGILEDMPVDPDNEAYEMPSEEGYQDYEPEA'],
     'protein' => ['name' => 'Yeast Rnq1 prion (405 aa)',
                   'seq'  => 'MDTDKLISEAESHFSQGNHAEAVAKLTSAAQSNPNDEQMSTIESLIQKIAGYVMDNRSGGSDASQDRAAGGGSSFMNTLMADSKGSSQTQLGKLALLATVMTHSSNKGSSNRGFDVGTVMSMLSGSGGGSQSMGASGLAALASQFFKSGNNSQGQGQGQGQGQGQGQGQGQGSFTALASLASSFMNSNNNNQQGQNQSSGGSSFGALASMASSFMHSNNNQNSNNSQQGYNQSYQNGNQNSQGYNNQQYQGGNGGYQQQQGQSGGAFSSLASMAQSYLGGGQTQSNQQQYNQQGQNNQQQYQQQGQNYQHQQQGQQQQQGHSSSFSALASMASSYLGNNSNSNSSYGGQQQANEYGRPQQNGQQQSNEYGRPQYGGNQNSNGQHESFNFSGNFSQQNNNGNQNRY'],
 ];
