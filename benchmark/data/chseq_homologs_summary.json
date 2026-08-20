@@ -1,0 +1,18 @@
+{
+  "set": "homologs",
+  "rows_total": 122,
+  "occurrences_used": 119,
+  "unique_sequences": 20,
+  "seqs_observed_both_E_and_H": 20,
+  "seqs_only_strand": 0,
+  "seqs_only_helix": 0,
+  "occurrences_strand": 68,
+  "occurrences_helix": 51,
+  "both_only_occurrences": 119,
+  "length_distribution": {
+    "6": 28,
+    "7": 63,
+    "8": 17,
+    "10": 11
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "set": "stringent",
+  "rows_total": 114940,
+  "occurrences_used": 113080,
+  "unique_sequences": 19583,
+  "seqs_observed_both_E_and_H": 19557,
+  "seqs_only_strand": 21,
+  "seqs_only_helix": 5,
+  "occurrences_strand": 57890,
+  "occurrences_helix": 55190,
+  "both_only_occurrences": 113024,
+  "length_distribution": {
+    "6": 109398,
+    "7": 3561,
+    "8": 121
+  }
+}

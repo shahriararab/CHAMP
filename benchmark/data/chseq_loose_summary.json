@@ -1,0 +1,19 @@
+{
+  "set": "loose",
+  "rows_total": 660053,
+  "occurrences_used": 633706,
+  "unique_sequences": 128689,
+  "seqs_observed_both_E_and_H": 123271,
+  "seqs_only_strand": 946,
+  "seqs_only_helix": 4472,
+  "occurrences_strand": 305583,
+  "occurrences_helix": 328123,
+  "both_only_occurrences": 615673,
+  "length_distribution": {
+    "6": 591143,
+    "7": 40340,
+    "8": 2080,
+    "9": 131,
+    "10": 12
+  }
+}
