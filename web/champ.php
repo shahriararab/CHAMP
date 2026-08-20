@@ -60,6 +60,13 @@ const MAX_LEN      = 10000;
 const MIN_LEN      = 3;
 const CORE_TIMEOUT = 20;
 const WINDOWS      = [3, 5, 7];
+/* The evolutionary track does NOT honour the user's window: level2.py and
+   pssm_features.py both smooth at a hardwired WIN = 5, and the cached UniRef50
+   profiles were built that way, so a residue it calls implicates 5 residues no
+   matter what the form says. Only the chart's band footprint needs to know, but
+   it needs to know per track or it would draw that track's windows at the wrong
+   width. Keep in step with level2.py::WIN if that ever changes. */
+const EVO_WINDOW   = 5;
 
 /* Minimum length for a thresholded run to count as a SEGMENT.
    Thresholding a smoothed profile directly lets a single residue that grazes the
@@ -1088,7 +1095,10 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
 
 <div class="card">
   <label>Per-residue profile</label>
-  <p class="muted" style="margin:0 0 10px">Click a track in the legend to show or hide it. Shaded bands mark predicted regions of the highlighted track.</p>
+  <p class="muted" style="margin:0 0 10px">Click a track in the legend to show or hide it. Shaded bands mark the
+    residues a track implicates: a score belongs to the smoothing window centred on that residue, so the band covers
+    the whole window, not just its centre. The darker tone marks residues covered by more than one window, the lighter
+    one residues reached by a single window. Grey bands are crossings too short to be called.</p>
   <div style="position:relative;height:330px"><canvas id="chart"></canvas></div>
   <div style="margin-top:10px">
     <label for="bandsel" style="display:inline;margin-right:8px">Shade regions for</label>
@@ -1224,6 +1234,7 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
         'regions' => $filt[$k]['kept'],
         'short_runs' => $filt[$k]['dropped'],
         'threshold' => (float)($data[$t['thresh']] ?? 0),
+        'window' => $k === 'evolutionary' ? EVO_WINDOW : (int)$data['window'],
     ], array_keys($chartTracks), array_values($chartTracks)),
 ], JSON_UNESCAPED_SLASHES) ?></script>
 <script>
@@ -1246,27 +1257,76 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
 
   // Region bands are drawn behind the lines by a tiny plugin, so the shaded
   // area always tracks whichever track the user selects below the chart.
+  //
+  // What gets shaded is the WINDOW FOOTPRINT, not the bare above-threshold
+  // residues. The profile is a windowed mean, so a call at residue i is a
+  // statement about [i-half, i+half]: shading only i understates which part of
+  // the sequence the score actually came from, and at window 7 that is a
+  // six-residue error at each end of every band. Terminal windows are truncated
+  // rather than dropped by the core, so the footprint is clamped the same way.
+  //
+  // Depth = how many above-threshold windows cover a residue, built with a
+  // difference array so a 20000-residue sequence costs one pass, not one pass
+  // per call. Two tones: residues reached by a single window are the fringe that
+  // one borderline centre can produce on its own, residues under two or more are
+  // corroborated by overlapping windows. The old single 0.13 tint could not
+  // show that distinction and was too faint to read against the plot lines.
   var bandTrack = D.tracks.length ? D.tracks[0].key : 'none';
+
+  function depths(runs, half, n){
+    var diff = new Int32Array(n + 2);
+    (runs || []).forEach(function(r){
+      for (var i = r[0]; i <= r[1]; i++){
+        diff[Math.max(1, i - half)] += 1;
+        diff[Math.min(n, i + half) + 1] -= 1;
+      }
+    });
+    var out = new Int32Array(n + 2), acc = 0;
+    for (var x = 1; x <= n; x++){ acc += diff[x]; out[x] = acc; }
+    return out;
+  }
+
+  // Paint every maximal run of residues sharing a class in one rect: adjacent
+  // fills of the same translucent colour would otherwise seam at every residue
+  // boundary and read as stripes.
+  function paintRuns(ctx, xa, ya, n, classOf, styleOf){
+    var step = n > 1 ? (xa.getPixelForValue(1) - xa.getPixelForValue(0)) : (xa.right - xa.left);
+    var start = 0, cls = 0;
+    function flush(end){
+      if (!cls) return;
+      var st = styleOf(cls);
+      if (!st) return;
+      var x1 = Math.max(xa.left, xa.getPixelForValue(start - 1) - step / 2);
+      var x2 = Math.min(xa.right, xa.getPixelForValue(end - 1) + step / 2);
+      ctx.fillStyle = st.colour; ctx.globalAlpha = st.alpha;
+      ctx.fillRect(x1, ya.top, Math.max(1, x2 - x1), ya.bottom - ya.top);
+    }
+    for (var x = 1; x <= n; x++){
+      var c = classOf(x);
+      if (c !== cls){ flush(x - 1); cls = c; start = x; }
+    }
+    flush(n);
+  }
+
   var bands = {
     id: 'bands',
     beforeDatasetsDraw: function(c){
       if (bandTrack === 'none') return;
       var t = D.tracks.find(function(x){ return x.key === bandTrack; });
       if (!t) return;
-      var xa = c.scales.x, ya = c.scales.y, ctx = c.ctx;
+      var xa = c.scales.x, ya = c.scales.y, ctx = c.ctx, n = D.n;
+      var half = Math.floor((t.window || 5) / 2);
+      var call = depths(t.regions, half, n);
+      var shortd = depths(t.short_runs, half, n);
       ctx.save();
-      // called segments: solid tint
-      ctx.fillStyle = t.colour; ctx.globalAlpha = 0.13;
-      t.regions.forEach(function(r){
-        var x1 = xa.getPixelForValue(r[0] - 1), x2 = xa.getPixelForValue(r[1] - 1);
-        ctx.fillRect(x1, ya.top, Math.max(1, x2 - x1), ya.bottom - ya.top);
-      });
-      // short runs: faint grey, so a filtered crossing is visible but clearly not a call
-      ctx.fillStyle = '#8a94a0'; ctx.globalAlpha = 0.10;
-      (t.short_runs || []).forEach(function(r){
-        var x1 = xa.getPixelForValue(r[0] - 1), x2 = xa.getPixelForValue(r[1] - 1);
-        ctx.fillRect(x1, ya.top, Math.max(2, x2 - x1), ya.bottom - ya.top);
-      });
+      // Short runs first and only where nothing was called, so a filtered
+      // crossing stays visible without tinting a real call grey.
+      paintRuns(ctx, xa, ya, n,
+        function(x){ return (!call[x] && shortd[x]) ? 1 : 0; },
+        function(){ return { colour: '#7c8794', alpha: 0.16 }; });
+      paintRuns(ctx, xa, ya, n,
+        function(x){ return call[x] ? (call[x] > 1 ? 2 : 1) : 0; },
+        function(cls){ return { colour: t.colour, alpha: cls === 2 ? 0.30 : 0.14 }; });
       ctx.restore();
     }
   };
