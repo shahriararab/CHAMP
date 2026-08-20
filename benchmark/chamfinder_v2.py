@@ -19,7 +19,9 @@ Channels (windowed mean, exact/first-principles scales):
   lowcx  : low-complexity = 1 - Shannon_entropy(window)/log2(20)
 
 v2 score = logistic( sum_k coef_k * (channel_k - mean_k)/std_k + intercept ),
-coefficients fit on AmyPro+CPAD-APR residues (class-balanced) and validated by
+coefficients fit on AmyPro+CPAD-APR residues (balanced LABEL classes -- sklearn
+class_weight='balanced' over aggregating vs non-aggregating residues, NOT over
+AmyPro's biological classes) and validated by
 grouped and cross-dataset CV (functional-prion AUC 0.37 -> 0.74; see LEVEL2_REPORT).
 
 Validation of the combiner is external (out-of-fold / cross-dataset); the shipped
@@ -46,8 +48,27 @@ MEAN = {"beta": 0.085, "hydro": -0.4614, "charge": -0.0125, "qn": 0.1049, "lowcx
 STD = {"beta": 0.2046, "hydro": 1.3603, "charge": 0.2121, "qn": 0.1546, "lowcx": 0.0847}
 COEF = {"beta": 0.166, "hydro": 0.1686, "charge": 0.1106, "qn": 0.5224, "lowcx": 0.1742}
 INTERCEPT = -0.1509
-V2_THRESHOLD = 0.7573        # MCC-optimal on combined residue data
-BETA_THRESHOLD = 0.31        # calibrated v1 beta threshold (was 0.16)
+# --- thresholds, all three recalibrated 2026-08-20 under one protocol
+# (benchmark/level6_threshold_calibration.py -> out/level6/threshold_calibration.json):
+# 5-fold CV on the track's own dataset, scored with THIS module's functions;
+# threshold = MCC maximum on each training fold, applied unchanged to the held-out
+# fold; the shipped value is the mean of the five training-fold optima. Metrics
+# quoted below are out-of-fold. Peptide sets use StratifiedKFold, residue sets
+# GroupKFold by protein.
+#
+# The fold-refit variant of the same protocol is a DIAGNOSTIC, not a deployment
+# value: refitting per fold moves the intercept, so its optimum (0.7035 for the
+# amyloid track) belongs to a model that is not the one shipped here.
+V2_THRESHOLD = 0.7745        # held-out MCC 0.168, P 0.387, R 0.107 (AmyPro+CPAD-APR)
+BETA_THRESHOLD = 0.4349      # PEPTIDE ONLY -- held-out MCC 0.491, P 0.608, R 0.808
+                             # on WaltzDB. There is deliberately NO protein-level
+                             # beta threshold: this scale's residue-level AUC is
+                             # 0.498 on AmyPro and 0.520 on CPAD-APR, i.e. chance,
+                             # and forcing an MCC optimum there is degenerate --
+                             # every fold runs to 0.9058 with recall 0.003. Above
+                             # the peptide boundary the beta profile is a
+                             # descriptive sequence property, not a classifier,
+                             # and the web layer suppresses its segment calls.
 
 # --- dedicated AMYLOID-CORE track (beta + hydrophobicity), fit on WaltzDB amyloid
 # hexapeptides; validated CPAD 0.81, CPAD-WaltzDB-free 0.78, AmyPro beta-amyloid
@@ -57,7 +78,7 @@ AMY_MEAN = {"beta": 0.391, "hydro": 1.057}
 AMY_STD = {"beta": 0.314, "hydro": 1.714}
 AMY_COEF = {"beta": 1.084, "hydro": 0.501}
 AMY_INTERCEPT = -0.848
-AMY_THRESHOLD = 0.394        # MCC-optimal on WaltzDB
+AMY_THRESHOLD = 0.3845       # held-out MCC 0.513, P 0.642, R 0.777 (WaltzDB)
 
 WINDOWS = (3, 5, 7)
 MAX_LEN = 20000

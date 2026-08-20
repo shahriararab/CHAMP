@@ -13,7 +13,7 @@ single combined score hides which regime a segment belongs to:
 |---|---|
 | **Amyloid-fibril core** | segments forming the cross-β core of an amyloid fibril (β-propensity + hydrophobicity, fitted on WaltzDB hexapeptides) |
 | **Aggregation (prion-aware)** | general aggregation-prone regions in *full-length proteins*, including Q/N-rich prion-like domains that a pure β scale misses — fitted on AmyPro/CPAD-APR; **not validated on short peptides, see below** |
-| **Classic β propensity** | the original single-scale extended-structure propensity, kept for continuity |
+| **Classic β propensity** | the original single-scale extended-structure propensity, kept for continuity — **thresholded below 15 residues only**, see below |
 | **Evolutionary (UniRef50)** | adds a UniRef50 evolutionary profile (conservation + profile-averaged β/Q-N) — see below for its coverage limit |
 
 Each track has its own calibrated threshold and its own region list.
@@ -38,6 +38,78 @@ as "amyloid core but not generally aggregation-prone." That reading is
 backwards: this track simply does not apply at peptide length. **For a peptide
 or hexapeptide, read the amyloid-fibril-core track; use this one for full-length
 protein sequences.**
+
+### The β track is not thresholded above the peptide boundary
+
+All three thresholds were recalibrated on 2026-08-20 under one protocol
+(`benchmark/level6_threshold_calibration.py`): 5-fold CV on each track's own
+dataset, scored with the deployed core, threshold taken as the MCC maximum on
+each training fold and applied unchanged to the held-out fold, shipped value the
+mean of the five fold optima. Peptide sets use StratifiedKFold, residue sets
+GroupKFold by protein.
+
+| track | threshold | held-out MCC | P | R | scope |
+|---|---|---|---|---|---|
+| amyloid-fibril core | **0.3845** | 0.513 | 0.642 | 0.777 | all lengths |
+| aggregation (prion-aware) | **0.7745** | 0.168 | 0.387 | 0.107 | ≥ 15 residues |
+| classic β | **0.4349** | 0.491 | 0.608 | 0.808 | **< 15 residues only** |
+
+The β track has no protein-level threshold on purpose. At residue level in
+full-length proteins that scale separates annotated aggregation-prone residues at
+AUC 0.498 (AmyPro) and 0.520 (CPAD-APR) — chance — and forcing an MCC optimum on
+residue data sends every fold to 0.9058 with recall 0.003, which is a calibration
+failure rather than a calibration result. Carrying the peptide-calibrated cut-off
+onto that task would be exactly the domain error the rest of this tool is built to
+avoid, so above the boundary CHAMP draws the β curve, ships it in the CSV and
+JSON, and **makes no calls from it**: no threshold line, no segments, no short
+runs. The UI says *Profile only*.
+
+Implemented as `track_profile_only()` in `web/champ.php`, deliberately distinct
+from `track_unavailable()` — an unavailable track is dropped from the chart, a
+profile-only one is not. The JSON download distinguishes all three states in
+`champ_track_applicability`: `applicable:true, thresholded:true`,
+`applicable:true, thresholded:false`, and `applicable:false`.
+
+A variant of the same protocol that re-estimates the logistic coefficients per
+fold is kept as a diagnostic; its optima (0.7035, 0.7690) are **not** deployment
+values, because refitting shifts the intercept and the resulting threshold belongs
+to a model other than the one shipped here.
+
+### Below 15 residues the input is a peptide, not a short protein
+
+That boundary does two things, because it answers one question. A hexapeptide is
+not a sequence to localise a core *within* — it **is** the unit of prediction,
+and that is how the amyloid-core track was fitted and validated: WaltzDB entries
+carry whole-peptide labels. Demanding a 5-residue segment inside a 6-residue
+input is a category error, not a filter: it means the VFF core of `KLVFFA` can
+never be called however strong it is, and the track reports "0 segments" for a
+peptide the model considers amyloidogenic.
+
+So below `CHAMP_V2_MIN_LEN` residues (default 15, floored at twice the segment
+minimum so a wider window can never escape it) CHAMP reports a **whole-peptide
+score per track** — `peptide_*_score`, which the core already emits as the
+maximum of the profile — against the same threshold, instead of a segment list.
+`KLVFFA` now reads *Above threshold, whole-peptide score 0.545 (threshold
+0.394)*.
+
+### …and the prion-aware track is withheld there rather than merely caveated
+
+Documenting that limit was not enough: a user reads the number, not the blurb.
+So the track is now **gated**. Below `CHAMP_V2_MIN_LEN` residues (default 15) it
+reports *Not applicable* — in the verdict box, in its tab, and by dropping out
+of the chart, ribbon and region tables — instead of a score that is worse than
+the single scale it was meant to improve on. This is deliberately the same
+mechanism the evolutionary track uses for a coverage miss, with a different
+reason attached: that one is *Not available* (no cached profile), this one is
+*Not applicable* (outside the fitted domain).
+
+- Configure with `CHAMP_V2_MIN_LEN` (default `15`); set it to `1` to disable.
+- Like the segment-length filter, the gate lives **entirely in the web layer**;
+  `chamfinder_v2.py` is unmodified and its raw profile and regions are stored
+  and served unchanged.
+- Nothing is hidden: the CSV still carries `v2_score` for every residue, and the
+  JSON download adds a `champ_track_applicability` block recording which tracks
+  were withheld and why, next to the untouched core output.
 
 ### The evolutionary track only covers 323 sequences, by design
 
