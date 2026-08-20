@@ -42,6 +42,8 @@
   "intercept": -0.3543,
   "threshold": 0.76,
   "threshold_mcc_full_data": 0.2551,
+  "threshold_mcc_full_data_note": "the MCC AT the shipped threshold on full data, NOT an alternative threshold; see benchmark/LEVEL6_EVO_THRESHOLD.md",
+  "threshold_provenance": "5-fold GroupKFold by protein, MCC-optimal on each training fold, mean = 0.7548; shipped 0.76 kept (benchmark/level6_evo_threshold_calibration.py, 2026-08-20)",
   "fit_on": "AmyPro + CPAD-APR residues (class-balanced), UniRef50 MMseqs profiles",
   "n_proteins": 398,
   "n_residues": 173723,
