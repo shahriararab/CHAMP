@@ -278,8 +278,16 @@ const TRACKS = [
 const EXAMPLES = [
     'amyloid' => ['name' => 'Amyloid hexapeptide (Aβ core)', 'seq' => 'KLVFFA'],
     'prion'   => ['name' => 'Q/N prion-like segment',        'seq' => 'QQNGNQGQGGYQQYNPQGGYQQYNPQGGYQQ'],
-    'protein' => ['name' => 'Human α-synuclein (140 aa)',
-                  'seq'  => 'MDVFMKGLSKAKEGVVAAAEKTKQGVAEAAGKTKEGVLYVGSKTKEGVVHGVATVAEKTKEQVTNVGGAVVTGVTAVAQKTVEGAGSIAAATGFVKKDQLGKNEEGAPQEGILEDMPVDPDNEAYEMPSEEGYQDYEPEA'],
+    // Rnq1, not α-synuclein. α-syn is the famous name, but at the default window
+    // it returns zero segments on ALL FOUR tracks, so the one example that was
+    // meant to show a whole protein showed an empty report. Rnq1 ([PIN+], the
+    // yeast prion) fills the prion-aware track (8 segments) and the evolutionary
+    // one (12), which is also the contrast the page's opening paragraph claims:
+    // a Q/N prion-like domain is not an amyloid core. It is one of the 323
+    // sequences with a cached UniRef50 profile, which is what the evolutionary
+    // track needs, and only 136 of those produce any segment at all.
+    'protein' => ['name' => 'Yeast Rnq1 prion (405 aa)',
+                  'seq'  => 'MDTDKLISEAESHFSQGNHAEAVAKLTSAAQSNPNDEQMSTIESLIQKIAGYVMDNRSGGSDASQDRAAGGGSSFMNTLMADSKGSSQTQLGKLALLATVMTHSSNKGSSNRGFDVGTVMSMLSGSGGGSQSMGASGLAALASQFFKSGNNSQGQGQGQGQGQGQGQGQGQGSFTALASLASSFMNSNNNNQQGQNQSSGGSSFGALASMASSFMHSNNNQNSNNSQQGYNQSYQNGNQNSQGYNNQQYQGGNGGYQQQQGQSGGAFSSLASMAQSYLGGGQTQSNQQQYNQQGQNNQQQYQQQGQNYQHQQQGQQQQQGHSSSFSALASMASSYLGNNSNSNSSYGGQQQANEYGRPQQNGQQQSNEYGRPQYGGNQNSNGQHESFNFSGNFSQQNNNGNQNRY'],
 ];
 
 /* ---------------------------------------------------------------- helpers */
@@ -936,7 +944,7 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
 
   <div data-pane="paste">
     <label for="seq">Protein sequence (plain or single-record FASTA)</label>
-    <textarea id="seq" name="seq" placeholder="MDVFMKGLSKAKEGVVAAAEKTKQGVAEAAGKTKEGVLYVGSKTKEGVVHGVATVAEKTKEQVTNVGGAVVTGVTAVAQKTVEGAGSIAAATGFVKKDQ..."><?= $h($form['seq']) ?></textarea>
+    <textarea id="seq" name="seq" placeholder="MDTDKLISEAESHFSQGNHAEAVAKLTSAAQSNPNDEQMSTIESLIQKIAGYVMDNRSGGSDASQDRAAGGGSSFMNTLMADSKGSSQTQLGKLALLATV..."><?= $h($form['seq']) ?></textarea>
     <p class="muted" style="margin:8px 0 0">Try:
       <?php foreach (EXAMPLES as $k => $ex): ?>
         <button type="button" class="btn sec ex" data-seq="<?= $h($ex['seq']) ?>"><?= $h($ex['name']) ?></button>
@@ -951,8 +959,8 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
 
   <div data-pane="uniprot" hidden>
     <label for="acc">UniProt accession</label>
-    <input type="text" id="acc" name="acc" value="<?= $h($form['acc']) ?>" placeholder="P37840" autocapitalize="characters" spellcheck="false">
-    <p class="muted" style="margin:8px 0 0">The sequence is fetched server-side from UniProtKB. Use the accession (P37840), not the entry name.</p>
+    <input type="text" id="acc" name="acc" value="<?= $h($form['acc']) ?>" placeholder="P25367" autocapitalize="characters" spellcheck="false">
+    <p class="muted" style="margin:8px 0 0">The sequence is fetched server-side from UniProtKB. Use the accession (P25367), not the entry name.</p>
   </div>
 
   <div class="row" style="margin-top:16px;align-items:flex-end">
