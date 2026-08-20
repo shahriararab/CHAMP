@@ -227,7 +227,8 @@ function filtered_tracks(array $d): array {
    three overlaid curves stay separable for the ~8% of men with red-green CVD
    and in greyscale print. The earlier red+orange pair failed both tests.
 
-   The three tracks, in display order. Everything downstream (chart, tables,
+   The tracks, in display order: three primary ones plus the optional
+   evolutionary fourth. Everything downstream (chart, tables,
    ribbon, CSV) is generated from this table, so adding a track later means
    editing one array rather than five code paths. */
 const TRACKS = [
@@ -907,9 +908,10 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
   <img class="hero-logo" src="/champ/champ_logo.png" alt="CHAMP logo" width="420" height="420">
   <div class="hero-text">
     <h1>CHAMP</h1>
-    <p>Three predictions, reported separately. CHAMP scores a protein sequence along three
-    independent tracks. A single combined score hides which regime a segment belongs to: an
-    amyloid core and a Q/N prion-like domain are both "aggregation-prone", but they are not
+    <p>Three predictions, reported separately, plus a fourth evolutionary track for sequences
+    with a cached UniRef50 profile. CHAMP scores a protein sequence along independent tracks
+    instead of merging them. A single combined score hides which regime a segment belongs to:
+    an amyloid core and a Q/N prion-like domain are both "aggregation-prone", but they are not
     the same thing.</p>
     <div class="acro">
       <span><b>CH</b>ameleon</span><span><b>A</b>myloid</span><span><b>M</b>isfolding</span><span><b>P</b>rion</span>
