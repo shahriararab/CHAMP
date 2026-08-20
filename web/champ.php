@@ -820,8 +820,6 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
  .legend div{border-left:3px solid;padding:4px 0 4px 11px;min-width:0}
  .legend b{display:block;font-size:13.5px;margin-bottom:3px;line-height:1.35}
  .legend span{color:var(--pt-muted);font-size:12.5px;line-height:1.5;hyphens:auto}
- @media (max-width:1000px){ .legend{grid-template-columns:repeat(2,minmax(0,1fr));gap:16px} }
- @media (max-width:620px){ .legend{grid-template-columns:1fr} }
 
  /* Real tab bar: the strip sits ON the panel's top edge and the active tab is
     "cut out" of that edge, so the connection between tab and content is visible
@@ -869,7 +867,7 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
  .pt-foot-bottom a{color:#9db8d0;text-decoration:underline;text-underline-offset:2px}
  .pt-foot-bottom a:hover{color:var(--pt-cyan-light)}
 
- @media (max-width:1040px){ .legend{grid-template-columns:repeat(2,minmax(0,1fr))} }
+ @media (max-width:1040px){ .legend{grid-template-columns:repeat(2,minmax(0,1fr));gap:16px} }
  @media (max-width:620px){ .legend{grid-template-columns:1fr} }
 
  @media (max-width:820px){
