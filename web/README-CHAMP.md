@@ -18,6 +18,40 @@ single combined score hides which regime a segment belongs to:
 
 Each track has its own calibrated threshold and its own region list.
 
+## Construct panels
+
+Uploading a FASTA with **two records or more** switches the report from "what
+does this sequence score" to **"what did these constructs change"**. The first
+record is taken as the reference (the wild type), every other record is aligned
+to it, and everything is reported in reference residue numbering: the sequence
+differences (`A30P`, `del 61-95`, `ins 12 aa after 60`), a difference map with
+one row per construct, an overlay of any construct against the reference, and a
+per-track verdict saying whether a segment was gained, lost or moved, or whether
+only the score shifted.
+
+Three things about it are load-bearing:
+
+- **A score change is always local; a call change need not be.** Every track is
+  a sliding-window mean, so a substitution at *p* can only move the profile
+  inside *p ± half-window*, and an indel only around its own junction. Segment
+  calls are different: a difference landing inside an above-threshold run can
+  split it, and each half may then fall under the length floor, so a segment can
+  be lost at positions whose score never moved. The report keeps the two apart.
+- **Lost is not the same as absent.** A reference segment outside the stretch a
+  construct covers is counted as *outside the construct*, not as lost. Only a
+  segment inside the covered stretch that is no longer called counts as lost.
+  Without this every truncation would read as a catastrophic loss of signal.
+- **Identity is measured over the residues the two share.** Neither a truncation
+  nor an internal deletion counts against it, because the question the
+  comparability gate asks is "is this the same protein", and only mismatched
+  residues answer that. Coverage reports the missing parts separately.
+
+The evolutionary track is not run on a panel: it covers only the 323 benchmark
+sequences, so it would report *not available* for every construct.
+
+Limits: 1000 records, a 2000-residue reference, 500000 residues in total, 2 MB
+of upload. A panel of 1000 constructs of a 500-residue protein takes about 9 s.
+
 ### The aggregation (prion-aware) track is tuned for full proteins, not peptides
 
 Its label says "general," but that only holds at the length it was fitted at.
@@ -136,6 +170,19 @@ A PHP front controller (`web/champ.php`) wrapping the stdlib-only compute core
 (`benchmark/chamfinder_v2.py`). PHP was chosen over a separate Python service so
 CHAMP drops into the existing nginx/PHP-FPM deployment with no new runtime, and
 so it can reuse the security posture already hardened in `chamfinder.php`.
+
+Construct panels go to a **third** core, `benchmark/champ_panel.py`, which
+imports `chamfinder_v2.py` as a library and scores the whole panel in one
+process: at 1000 records the interpreter start-up dominates everything else, so
+one process per record would turn 9 s into minutes. Which tracks may be read as
+calls is decided in the web layer, as it is everywhere else in CHAMP, and passed
+in as parameters rather than re-derived there. EMBOSS `needle` is a soft
+dependency, used in a single batch call for the constructs that carry an indel;
+substitution-only and pure-truncation constructs never reach an aligner, and
+without EMBOSS the rest are listed as not aligned instead of failing the panel.
+Full construct profiles are never stored: the panel file keeps only the sparse
+difference against the reference, and a construct's own detail page re-runs the
+core, which costs about 6 ms.
 
 The evolutionary track is a **second, optional** core (`benchmark/champ_evolutionary.py`),
 run as a best-effort second `proc_open()` call after the main core. It never

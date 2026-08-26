@@ -156,6 +156,49 @@ echo '{"sequence":"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKA
 # -> {"available": false}   (arbitrary sequence, correctly not covered)
 ```
 
+## 1c. Construct panels (multi-record FASTA)
+
+Uploading a FASTA with two records or more reads it as a panel of CONSTRUCTS of
+one protein: the first record is the reference, every other record is aligned to
+it, and the report is differential, in reference residue numbering.
+
+```bash
+sudo install -m 644 -o root -g root benchmark/champ_panel.py /opt/champ/champ_panel.py
+```
+
+It imports `chamfinder_v2.py` as a sibling, so it must live in the same
+directory, and it runs under the same stdlib-only `CHAMP_PYTHON` as the main
+core. It does NOT use the evolutionary track: that track covers only the 323
+benchmark sequences, so on a panel of constructs it would be unavailable for
+every row.
+
+**EMBOSS is a soft dependency.** Constructs that differ from the reference by
+substitutions alone are compared position by position, and a construct that is
+purely the reference with a piece removed or a piece added is resolved by
+trimming; neither reaches an aligner. Anything else is aligned with EMBOSS
+`needle`, in ONE batch call for the whole panel:
+
+```bash
+sudo apt-get install -y emboss      # provides /usr/bin/needle
+```
+
+Without it those constructs are listed and reported as not aligned, with the
+reason on the page, and the rest of the panel is unaffected. Override the path
+with `CHAMP_NEEDLE` if it is somewhere else.
+
+Smoke test:
+
+```bash
+printf '{"records":[{"name":"wt","seq":"KLVFFAEDVGSNKGAIIGLMVGGVV"},{"name":"m","seq":"KLVFFAEDVGSNKGAIIGLPVGGVV"}],"window":5,"min_region_len":5,"v2_min_len":15,"epsilon":0.05,"min_identity":0.4,"track_policy":{"amyloid":"calls","v2":"calls","beta":"calls"}}' \
+  | python3 /opt/champ/champ_panel.py
+# -> "diff_label":"V20P"   and a verdict per track
+```
+
+Limits, all in `web/champ.php`: 1000 records, a reference of 2000 residues,
+500000 residues in total, 2 MB of upload. A panel of 1000 constructs of a
+500-residue protein takes about 9 s end to end, which is why the nginx block
+below raises `fastcgi_read_timeout`.
+
 ## 2. Job directory (NOT web-served)
 
 ```bash
@@ -188,8 +231,8 @@ resolves against the parent and requests `/chart.umd.min.js`, which 404s and
 leaves the plot silently empty: the exact failure the vendoring prevents.
 
 Paths are overridable by environment variable (`CHAMP_JOBS_DIR`, `CHAMP_CORE`,
-`CHAMP_PYTHON`, and for the optional evolutionary track, `CHAMP_EVO_CORE` /
-`CHAMP_EVO_PYTHON`); the built-in defaults are the PROTEUS paths above, so no
+`CHAMP_PYTHON`, `CHAMP_PANEL_CORE` for the construct-panel core, and for the
+optional evolutionary track, `CHAMP_EVO_CORE` / `CHAMP_EVO_PYTHON`); the built-in defaults are the PROTEUS paths above, so no
 edit is required for a standard install. `CHAMP_EVO_CORE` defaults to
 `/opt/champ/champ_evolutionary.py` — if step 1b was skipped, that file simply
 does not exist, `proc_open()` fails to start it, and `run_evo_core()` treats that

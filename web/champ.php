@@ -33,7 +33,12 @@ if (!function_exists('record_user_job')) {
     function update_user_job_status(...$a) {}
 }
 
-set_time_limit(60);
+/* A construct panel of 1000 records is roughly 9 s of compute, so the ceiling is
+   raised well above what a single sequence needs. On Unix this timer does not
+   count time spent waiting on a child process anyway, which is where nearly all
+   of a panel run goes; nginx's fastcgi_read_timeout is the limit that actually
+   bites and deploy/nginx-champ.conf sets it accordingly. */
+set_time_limit(300);
 
 define('JOBS_BASE', getenv('CHAMP_JOBS_DIR') ?: '/var/www/proteus-cmm/data/champ_jobs');
 define('CORE',      getenv('CHAMP_CORE')     ?: '/opt/champ/chamfinder_v2.py');
@@ -55,7 +60,33 @@ define('EVO_CORE',    getenv('CHAMP_EVO_CORE') ?: '/opt/champ/champ_evolutionary
 define('EVO_PYTHON', getenv('CHAMP_EVO_PYTHON') ?: PYTHON);
 const EVO_CORE_TIMEOUT = 10;
 
-const MAX_UPLOAD   = 1048576;   // 1 MB; the residue cap bites first
+/* Construct-panel core: a multi-record FASTA whose records are constructs of ONE
+   protein, compared against the first record. Same no-shell proc_open contract
+   as the main core, on a longer leash because it scores and aligns up to a
+   thousand sequences in one run (about 9 s for 1000 x 500 aa, measured).
+   It shells out to EMBOSS needle for the constructs that carry an indel; see
+   deploy/INSTALL.md. Where needle is absent it still resolves the pure
+   truncation and pure insertion cases and marks the rest not comparable, so the
+   dependency is a quality-of-result one rather than a hard requirement. */
+define('PANEL_CORE', getenv('CHAMP_PANEL_CORE') ?: '/opt/champ/champ_panel.py');
+const PANEL_CORE_TIMEOUT  = 240;
+const PANEL_MAX_RECORDS   = 1000;
+/* The aligner is the reason the reference has its own, lower length cap:
+   alignment cost grows with the PRODUCT of the two lengths, so a panel of 1000
+   constructs of a 2000-residue protein is already 4 x 10^9 cells. Scoring alone
+   would happily take a 10000-residue reference. */
+const PANEL_MAX_WT_LEN    = 2000;
+const PANEL_MAX_TOTAL     = 500000;
+/* Smallest score change worth calling a change rather than rounding noise. */
+const PANEL_EPSILON       = 0.05;
+/* Identity, over the residues a construct and the reference actually share,
+   below which a record is reported but not compared. See champ_panel.py. */
+const PANEL_MIN_IDENTITY  = 0.40;
+/* The evolutionary track is deliberately not run on a panel: it covers only the
+   323 benchmark sequences, so it would be unavailable for every construct. */
+const PANEL_TRACKS        = ['amyloid', 'v2', 'beta'];
+
+const MAX_UPLOAD   = 2097152;   // 2 MB; the residue caps bite first
 const MAX_LEN      = 10000;
 const MIN_LEN      = 3;
 const CORE_TIMEOUT = 20;
@@ -316,44 +347,115 @@ function job_dir(string $id): ?string {
     return is_dir($d) ? $d : null;
 }
 
-/** Normalise pasted text / an uploaded file into a bare sequence. */
-function parse_sequence(string $raw, ?string &$label): string {
+/** Split pasted text or an uploaded file into FASTA records, headers unparsed.
+    Text with no header line at all is one record with a null header, which is
+    what a plain pasted sequence is. */
+function split_fasta(string $raw): array {
     $raw = str_replace(["\r\n", "\r"], "\n", $raw);
     $raw = preg_replace('/^\xEF\xBB\xBF/', '', $raw);   // Word/Excel BOM
 
-    $headers = [];
-    $body    = [];
+    $recs = [];
+    $cur  = null;
     foreach (explode("\n", $raw) as $line) {
         $line = trim($line);
         if ($line === '') continue;
-        if ($line[0] === '>' || $line[0] === ';') { $headers[] = ltrim(substr($line, 1)); continue; }
-        $body[] = $line;
+        if ($line[0] === '>' || $line[0] === ';') {
+            if ($cur !== null) $recs[] = $cur;
+            $cur = ['header' => ltrim(substr($line, 1)), 'body' => ''];
+            continue;
+        }
+        if ($cur === null) $cur = ['header' => null, 'body' => ''];
+        $cur['body'] .= $line;
     }
-    if (count($headers) > 1) {
-        throw new RuntimeException('That looks like a multi-sequence FASTA file. CHAMP analyses one sequence per run, so please submit a single record.');
-    }
-    if ($headers) $label = clip_utf8($headers[0], 120);
+    if ($cur !== null) $recs[] = $cur;
+    return $recs;
+}
 
-    $seq = strtoupper(preg_replace('/\s+/', '', implode('', $body)));
+/** Validate and normalise one record body into a bare sequence.
+    $where names the record in any error message, so a panel can say which of a
+    thousand records was rejected instead of just that something was. */
+function normalise_sequence(string $body, string $where = 'the sequence'): string {
+    $seq = strtoupper(preg_replace('/\s+/', '', $body));
     // Residue numbering and a trailing stop are safe to drop; a GAP is not,
     // because removing it would silently renumber every residue after it.
     $seq = str_replace('*', '', preg_replace('/[0-9]/', '', $seq));
 
     if ($seq === '') throw new RuntimeException('No sequence was found in what you submitted.');
     if (strpbrk($seq, '-.') !== false) {
-        throw new RuntimeException('That sequence contains alignment gaps ("-" or "."). Please submit an ungapped sequence, because removing the gaps here would renumber every residue after them.');
+        throw new RuntimeException(ucfirst($where) . ' contains alignment gaps ("-" or "."). Please submit an ungapped sequence, because removing the gaps here would renumber every residue after them.');
     }
     if (preg_match('/[^ACDEFGHIKLMNPQRSTVWY]/', $seq, $m)) {
         $ch = $m[0];
         $extra = in_array($ch, ['B', 'Z', 'X', 'J', 'U', 'O'], true)
             ? " CHAMP's scales are defined only for the standard 20 amino acids, so ambiguous or non-standard residues ($ch) cannot be scored."
             : '';
-        throw new RuntimeException("Unexpected character '" . htmlspecialchars($ch, ENT_QUOTES) . "' in the sequence." . $extra);
+        throw new RuntimeException("Unexpected character '" . htmlspecialchars($ch, ENT_QUOTES) . "' in " . $where . '.' . $extra);
     }
     if (strlen($seq) > MAX_LEN) {
-        throw new RuntimeException('The sequence is ' . number_format(strlen($seq)) . ' residues long; the limit is ' . number_format(MAX_LEN) . '.');
+        throw new RuntimeException(ucfirst($where) . ' is ' . number_format(strlen($seq)) . ' residues long; the limit is ' . number_format(MAX_LEN) . '.');
     }
     return $seq;
+}
+
+/** Normalise pasted text / a single-record file into one bare sequence. */
+function parse_sequence(string $raw, ?string &$label): string {
+    $recs = split_fasta($raw);
+    if (count($recs) > 1) {
+        throw new RuntimeException('That looks like a multi-sequence FASTA file. CHAMP analyses one sequence per run here, so please submit a single record, or upload the file on the Upload FASTA tab to compare a set of constructs against the first record.');
+    }
+    if (!$recs) throw new RuntimeException('No sequence was found in what you submitted.');
+    if ($recs[0]['header'] !== null && $recs[0]['header'] !== '') {
+        $label = clip_utf8($recs[0]['header'], 120);
+    }
+    return normalise_sequence($recs[0]['body']);
+}
+
+/**
+ * Parse a multi-record FASTA into a construct panel.
+ *
+ * One bad record does not fail the submission. A panel is a set of constructs
+ * assembled by hand, and rejecting all 400 of them because record 217 carries a
+ * selenocysteine helps nobody: the bad record is set aside with its reason and
+ * shown as skipped in the report. The FIRST record is the exception, since it is
+ * the reference everything else is measured against and there is no panel
+ * without it.
+ */
+function parse_records(string $raw): array {
+    $recs = split_fasta($raw);
+    if (count($recs) > PANEL_MAX_RECORDS) {
+        throw new RuntimeException('The file holds ' . number_format(count($recs))
+            . ' records; a construct panel is limited to ' . number_format(PANEL_MAX_RECORDS) . '.');
+    }
+    $out = ['records' => [], 'skipped' => []];
+    $total = 0;
+    foreach ($recs as $i => $r) {
+        $label = ($r['header'] !== null && $r['header'] !== '')
+               ? clip_utf8($r['header'], 120) : 'record ' . ($i + 1);
+        try {
+            $seq = normalise_sequence($r['body'], 'record ' . ($i + 1) . ' (' . $label . ')');
+        } catch (RuntimeException $e) {
+            if ($i === 0) {
+                throw new RuntimeException('The first record is the reference every other '
+                    . 'construct is compared against, so it has to be usable. ' . $e->getMessage());
+            }
+            $out['skipped'][] = ['i' => $i, 'label' => $label, 'reason' => $e->getMessage()];
+            continue;
+        }
+        $total += strlen($seq);
+        if ($total > PANEL_MAX_TOTAL) {
+            throw new RuntimeException('The panel passes ' . number_format(PANEL_MAX_TOTAL)
+                . ' residues in total at record ' . ($i + 1) . '. Please split it into smaller panels.');
+        }
+        $out['records'][] = ['label' => $label, 'seq' => $seq];
+    }
+    if (!$out['records']) throw new RuntimeException('No usable sequence was found in that file.');
+    if (strlen($out['records'][0]['seq']) > PANEL_MAX_WT_LEN) {
+        throw new RuntimeException('The reference sequence is ' . number_format(strlen($out['records'][0]['seq']))
+            . ' residues long. A construct panel aligns every record against it, and that cost grows with the '
+            . 'product of the two lengths, so the reference is limited to ' . number_format(PANEL_MAX_WT_LEN)
+            . ' residues here. A single sequence of up to ' . number_format(MAX_LEN) . ' is still fine.');
+    }
+    return $out;
 }
 
 /** Fetch one UniProtKB entry as FASTA from a FIXED host; redirects refused. */
@@ -397,18 +499,35 @@ function fetch_uniprot(string $acc): string {
 
 /** Run the core. No shell: proc_open() with an argument array, JSON on stdin. */
 function run_core(array $request): array {
+    return run_json_core([PYTHON, CORE], $request, CORE_TIMEOUT);
+}
+
+/** Run the construct-panel core. Same contract, longer leash. */
+function run_panel_core(array $request): array {
+    return run_json_core([PYTHON, PANEL_CORE], $request, PANEL_CORE_TIMEOUT);
+}
+
+function run_json_core(array $argv, array $request, int $timeout): array {
     $desc  = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
     $cwd   = is_dir(JOBS_BASE) ? JOBS_BASE : sys_get_temp_dir();
-    $proc  = proc_open([PYTHON, CORE], $desc, $pipes, $cwd, ['LC_ALL' => 'C.UTF-8']);
+    $proc  = proc_open($argv, $desc, $pipes, $cwd, ['LC_ALL' => 'C.UTF-8']);
     if (!is_resource($proc)) throw new RuntimeException('The analysis engine could not be started.');
 
-    fwrite($pipes[0], json_encode($request));
+    // A construct panel can be a couple of megabytes of JSON, which is more
+    // than a pipe buffer holds, so the write is looped rather than assumed.
+    // The core reads stdin to EOF before it computes anything, so it drains.
+    $payload = json_encode($request);
+    for ($off = 0; $off < strlen($payload);) {
+        $w = fwrite($pipes[0], substr($payload, $off, 65536));
+        if ($w === false || $w === 0) break;
+        $off += $w;
+    }
     fclose($pipes[0]);
     stream_set_blocking($pipes[1], false);
     stream_set_blocking($pipes[2], false);
 
     $out = $err = '';
-    $deadline = microtime(true) + CORE_TIMEOUT;
+    $deadline = microtime(true) + $timeout;
     $open = [1 => $pipes[1], 2 => $pipes[2]];
     while ($open && microtime(true) < $deadline) {
         $read = array_values($open); $w = $e = null;
@@ -427,10 +546,10 @@ function run_core(array $request): array {
     foreach ($pipes as $p) if (is_resource($p)) fclose($p);
     $rc = proc_close($proc);
 
-    if ($timedOut) throw new RuntimeException('The analysis timed out. Please try a shorter sequence.');
+    if ($timedOut) throw new RuntimeException('The analysis timed out. Please try a shorter sequence, or a smaller construct panel.');
     $data = json_decode($out, true);
     if (!is_array($data)) {
-        error_log('champ: core rc=' . $rc . ' stderr=' . substr($err, 0, 500));
+        error_log('champ: core ' . $argv[1] . ' rc=' . $rc . ' stderr=' . substr($err, 0, 500));
         throw new RuntimeException('The analysis engine did not return a usable result.');
     }
     if (isset($data['error'])) throw new RuntimeException((string)$data['error']);
@@ -487,6 +606,162 @@ function run_evo_core(string $sequence): array {
     }
 }
 
+/* ------------------------------------------------------ construct panels */
+
+/** One record out of a stored panel's input.fasta, already normalised on the
+    way in, so nothing needs re-validating here. */
+function panel_record(string $dir, int $i): ?array {
+    if ($i < 0) return null;
+    $raw = @file_get_contents("$dir/input.fasta");
+    if ($raw === false) return null;
+    $recs = split_fasta($raw);
+    if (!isset($recs[$i])) return null;
+    return [
+        'label' => (string)($recs[$i]['header'] ?? ''),
+        'seq'   => strtoupper(preg_replace('/\s+/', '', $recs[$i]['body'])),
+    ];
+}
+
+/**
+ * Full single-sequence result for ONE record of a panel, by re-running the core.
+ *
+ * Deliberately recomputed rather than stored. The core costs about 6 ms for a
+ * 500-residue sequence and is deterministic, whereas storing every construct's
+ * four profiles and five channels would cost tens of megabytes per panel to
+ * serve the handful of rows anyone actually opens. The panel file keeps only
+ * what the panel view itself needs, which is the sparse difference against the
+ * reference.
+ */
+function panel_single(array $panel, string $dir, int $i): array {
+    $rec = panel_record($dir, $i);
+    if ($rec === null || $rec['seq'] === '') {
+        throw new RuntimeException('That construct is not part of this panel.');
+    }
+    $d = run_core(['sequence' => $rec['seq'], 'window' => (int)$panel['window']]);
+    $d['label']  = $rec['label'];
+    $d['source'] = 'panel';
+    $d['acc']    = '';
+    $d['at']     = (string)($panel['at'] ?? date('c'));
+    // The evolutionary track is not run on a panel, so every record carries the
+    // same "not available" shape the single-sequence page already knows how to
+    // render, rather than a missing key.
+    $d['evolutionary_available']     = false;
+    $d['evolutionary_score']         = array_fill(0, strlen($rec['seq']), null);
+    $d['evolutionary_regions']       = [];
+    $d['evolutionary_threshold']     = null;
+    $d['peptide_evolutionary_score'] = null;
+    $d['panel_index'] = $i;
+    return $d;
+}
+
+/** Verdict vocabulary, in one place: the table, the chart and the CSV all read
+    from here so a wording change cannot land in two of the three. */
+const VERDICTS = [
+    'unchanged'   => ['label' => 'No change',        'tone' => 'ok',   'why' => 'no segment call moved and no score moved by the reporting threshold'],
+    'score_shift' => ['label' => 'Score shifted',    'tone' => 'warn', 'why' => 'the profile moved but every segment call is the same'],
+    'shifted'     => ['label' => 'Boundary moved',   'tone' => 'warn', 'why' => 'the same segments are called, with different edges'],
+    'gained'      => ['label' => 'Segment gained',   'tone' => 'up',   'why' => 'a segment is called here that the reference does not have'],
+    'lost'        => ['label' => 'Segment lost',     'tone' => 'down', 'why' => 'a reference segment is not called in this construct'],
+    'changed'     => ['label' => 'Gained and lost',  'tone' => 'down', 'why' => 'segments both appeared and disappeared'],
+    'crossed'     => ['label' => 'Crossed threshold','tone' => 'up',   'why' => 'the whole-peptide score moved across the threshold'],
+    'unavailable' => ['label' => 'Not applicable',   'tone' => 'na',   'why' => 'this track cannot be read at this length'],
+];
+
+/** Panel summary CSV: one row per record, the reference first. */
+function panel_summary_csv(array $p): string {
+    $head = ['index', 'name', 'length', 'role', 'identity_pct', 'coverage_pct',
+             'differences', 'substitutions', 'residues_deleted', 'residues_inserted', 'comparable'];
+    foreach (PANEL_TRACKS as $k) {
+        $head[] = $k . '_verdict';
+        $head[] = $k . '_max_abs_delta';
+        $head[] = $k . '_max_delta_pos';
+        $head[] = $k . '_segments';
+        $head[] = $k . '_gained';
+        $head[] = $k . '_lost';
+        $head[] = $k . '_boundary_moved';
+        $head[] = $k . '_outside_construct';
+    }
+    $rows = [$head];
+
+    $wtRow = [0, $p['wt']['name'], $p['wt']['n'], 'reference', '100.0', '100.0',
+              'reference', 0, 0, 0, 'yes'];
+    foreach (PANEL_TRACKS as $k) {
+        $t = $p['wt']['tracks'][$k] ?? [];
+        $wtRow[] = ($t['policy'] ?? '') === 'calls' ? 'reference' : (string)($t['policy'] ?? '');
+        $wtRow[] = '0'; $wtRow[] = '';
+        $wtRow[] = ($t['policy'] ?? '') === 'calls' ? count($t['segments'] ?? []) : '';
+        $wtRow[] = ''; $wtRow[] = ''; $wtRow[] = ''; $wtRow[] = '';
+    }
+    $rows[] = $wtRow;
+
+    foreach ($p['variants'] as $v) {
+        $r = [$v['i'], $v['name'], $v['n'], 'construct',
+              isset($v['identity']) ? number_format(100 * $v['identity'], 1) : '',
+              isset($v['coverage']) ? number_format(100 * $v['coverage'], 1) : '',
+              $v['diff_label'] ?? '', $v['n_sub'] ?? '', $v['n_del'] ?? '', $v['n_ins'] ?? '',
+              empty($v['comparable']) ? 'no: ' . ($v['reason'] ?? '') : 'yes'];
+        foreach (PANEL_TRACKS as $k) {
+            $t = $v['tracks'][$k] ?? null;
+            if (!$t) { $r = array_merge($r, ['', '', '', '', '', '', '', '']); continue; }
+            $r[] = $t['verdict'];
+            $r[] = number_format((float)$t['max_abs_delta'], 4);
+            $r[] = $t['max_delta_pos'] ?? '';
+            $r[] = $t['n_var_segments'] ?? '';
+            $r[] = isset($t['gained']) ? count($t['gained']) : '';
+            $r[] = isset($t['lost']) ? count($t['lost']) : '';
+            $r[] = isset($t['shifted']) ? count($t['shifted']) : '';
+            $r[] = isset($t['outside']) ? count($t['outside']) : '';
+        }
+        $rows[] = $r;
+    }
+    $out = '';
+    foreach ($rows as $r) {
+        $out .= implode(',', array_map(function ($c) {
+            $c = (string)$c;
+            return preg_match('/[",\r\n]/', $c) ? '"' . str_replace('"', '""', $c) . '"' : $c;
+        }, $r)) . "\n";
+    }
+    return $out;
+}
+
+/**
+ * Difference matrix for one track: reference positions down, constructs across.
+ *
+ * An empty cell means the construct does not have that residue at all, which is
+ * a different statement from a zero, and the two must not be conflated: a
+ * deleted region has no score to compare, while a zero says the score is
+ * identical. Written straight to the output stream because at 1000 constructs
+ * the matrix is a few megabytes and there is no reason to hold it in memory.
+ */
+function panel_delta_matrix(array $p, string $track): void {
+    $n   = (int)$p['wt']['n'];
+    $wtT = $p['wt']['tracks'][$track];
+    $cols = [];
+    foreach ($p['variants'] as $v) {
+        if (empty($v['comparable']) || !isset($v['tracks'][$track])) continue;
+        $t = $v['tracks'][$track];
+        $sparse = [];
+        foreach ($t['delta']['pos'] as $x => $pos) $sparse[$pos] = $t['delta']['val'][$x];
+        $gap = [];
+        foreach (($v['deleted'] ?? []) as $r) for ($i = $r[0]; $i <= $r[1]; $i++) $gap[$i] = true;
+        $cols[] = ['name' => $v['name'], 'd' => $sparse, 'gap' => $gap];
+    }
+    $esc = function ($c) {
+        $c = (string)$c;
+        return preg_match('/[",\r\n]/', $c) ? '"' . str_replace('"', '""', $c) . '"' : $c;
+    };
+    $line = ['position', 'wt_residue', 'wt_' . $track . '_score'];
+    foreach ($cols as $c) $line[] = $esc($c['name']);
+    echo implode(',', $line) . "\n";
+    for ($i = 1; $i <= $n; $i++) {
+        $line = [$i, $p['wt']['sequence'][$i - 1], $wtT['score'][$i - 1]];
+        foreach ($cols as $c) {
+            $line[] = isset($c['gap'][$i]) ? '' : ($c['d'][$i] ?? 0);
+        }
+        echo implode(',', $line) . "\n";
+    }
+}
+
 /**
  * Per-residue CSV across every track.
  *
@@ -537,14 +812,67 @@ function result_csv(array $d): string {
 $error = null; $data = null; $jobId = '';
 $form  = ['source' => 'paste', 'seq' => '', 'acc' => '', 'window' => 5];
 
+$panel = null; $panelSeq = null;
+
 // ---- downloads ----
 if (isset($_GET['dl'], $_GET['job'])) {
-    $dir = job_dir((string)$_GET['job']);
-    $raw = $dir ? @file_get_contents("$dir/result.json") : false;
-    $d   = $raw ? json_decode($raw, true) : null;
-    if (!is_array($d)) { http_response_code(404); exit('Not found'); }
-    header('X-Content-Type-Options: nosniff');
+    $dir  = job_dir((string)$_GET['job']);
     $stem = 'champ_' . substr((string)$_GET['job'], 0, 8);
+    $d    = null;
+
+    // A panel job has no result.json. Its own downloads are served here; the
+    // per-construct CSV and JSON fall through to the single-sequence writers
+    // below with a freshly recomputed result, so there is one implementation of
+    // each format rather than two that can drift.
+    $praw = $dir ? @file_get_contents("$dir/panel.json") : false;
+    $p    = $praw ? json_decode($praw, true) : null;
+    if (is_array($p)) {
+        header('X-Content-Type-Options: nosniff');
+        switch ((string)$_GET['dl']) {
+            case 'aln':
+                $aln = @file_get_contents("$dir/alignment.fasta");
+                if ($aln === false) { http_response_code(404); exit('Not found'); }
+                header('Content-Type: text/plain; charset=utf-8');
+                header('Content-Disposition: attachment; filename="' . $stem . '_alignment.fasta"');
+                echo $aln;
+                exit;
+            case 'panel':
+                header('Content-Type: application/json');
+                header('Content-Disposition: attachment; filename="' . $stem . '_panel.json"');
+                echo $praw;
+                exit;
+            case 'summary':
+                header('Content-Type: text/csv');
+                header('Content-Disposition: attachment; filename="' . $stem . '_panel_summary.csv"');
+                echo panel_summary_csv($p);
+                exit;
+            case 'delta':
+                $tk = (string)($_GET['track'] ?? '');
+                if (!in_array($tk, PANEL_TRACKS, true)) { http_response_code(404); exit('Not found'); }
+                header('Content-Type: text/csv');
+                header('Content-Disposition: attachment; filename="' . $stem . '_delta_' . $tk . '.csv"');
+                panel_delta_matrix($p, $tk);
+                exit;
+            case 'csv':
+            case 'json':
+                if (!isset($_GET['seq']) || !ctype_digit((string)$_GET['seq'])) {
+                    http_response_code(404); exit('Not found');
+                }
+                try { $d = panel_single($p, $dir, (int)$_GET['seq']); }
+                catch (Throwable $e) { http_response_code(404); exit('Not found'); }
+                $stem .= '_' . (int)$_GET['seq'];
+                break;
+            default:
+                http_response_code(404); exit('Not found');
+        }
+    }
+
+    if ($d === null) {
+        $raw = $dir ? @file_get_contents("$dir/result.json") : false;
+        $d   = $raw ? json_decode($raw, true) : null;
+        if (!is_array($d)) { http_response_code(404); exit('Not found'); }
+        header('X-Content-Type-Options: nosniff');
+    }
     if ($_GET['dl'] === 'json') {
         header('Content-Type: application/json');
         header('Content-Disposition: attachment; filename="' . $stem . '.json"');
@@ -609,13 +937,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $form['window'] = $window;
 
         $label = null;
+        $panelRaw = null;
+        $panelFile = '';
         switch ($form['source']) {
             case 'file':
                 if (!isset($_FILES['fasta']) || $_FILES['fasta']['error'] !== UPLOAD_ERR_OK) {
                     throw new RuntimeException('Please choose a sequence file to upload.');
                 }
                 if ($_FILES['fasta']['size'] <= 0 || $_FILES['fasta']['size'] > MAX_UPLOAD) {
-                    throw new RuntimeException('The sequence file must be between 1 byte and 1 MB.');
+                    throw new RuntimeException('The sequence file must be between 1 byte and 2 MB.');
                 }
                 $ext = strtolower(pathinfo($_FILES['fasta']['name'], PATHINFO_EXTENSION));
                 if (!in_array($ext, ['fasta', 'fa', 'faa', 'fas', 'seq', 'txt'], true)) {
@@ -623,6 +953,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
                 $raw = file_get_contents($_FILES['fasta']['tmp_name']);
                 if ($raw === false) throw new RuntimeException('The uploaded file could not be read.');
+                // Two records or more is a construct panel, not an error. One is
+                // the ordinary single-sequence run, unchanged.
+                if (count(split_fasta($raw)) > 1) {
+                    $panelRaw  = $raw;
+                    $panelFile = clip_utf8(basename($_FILES['fasta']['name']), 120);
+                    break;
+                }
                 $sequence = parse_sequence($raw, $label);
                 if ($label === null) $label = clip_utf8(basename($_FILES['fasta']['name']), 120);
                 break;
@@ -635,6 +972,72 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             default:
                 if (trim($form['seq']) === '') throw new RuntimeException('Please paste a protein sequence.');
                 $sequence = parse_sequence($form['seq'], $label);
+        }
+
+        /* ---------------- construct panel: many records, one reference ----- */
+        if ($panelRaw !== null) {
+            $parsed = parse_records($panelRaw);
+            if (count($parsed['records']) < 2) {
+                $why = $parsed['skipped'] ? ' ' . $parsed['skipped'][0]['reason'] : '';
+                throw new RuntimeException('Only ' . count($parsed['records']) . ' record in that file could be used, '
+                    . 'so there is nothing to compare against the reference.' . $why);
+            }
+            $wt = $parsed['records'][0];
+            if (strlen($wt['seq']) < max(MIN_LEN, $window)) {
+                throw new RuntimeException('The reference sequence is only ' . strlen($wt['seq'])
+                    . ' residues long; it must be at least ' . $window . ' to fill a ' . $window . '-residue window.');
+            }
+
+            $jobId  = bin2hex(random_bytes(16));
+            $jobdir = JOBS_BASE . '/' . $jobId;
+            if (!is_dir(JOBS_BASE)) @mkdir(JOBS_BASE, 0750, true);
+            if (!mkdir($jobdir, 0750) || !is_dir($jobdir)) {
+                throw new RuntimeException('Could not create a job directory.');
+            }
+            // The NORMALISED records are what gets stored, because they are what
+            // was analysed. The per-construct detail pages re-run the core from
+            // this file rather than from stored profiles, so it is the panel's
+            // source of truth and not merely a copy of the upload.
+            $fasta = '';
+            foreach ($parsed['records'] as $r) {
+                $fasta .= '>' . $r['label'] . "\n" . chunk_split($r['seq'], 60, "\n");
+            }
+            @file_put_contents("$jobdir/input.fasta", $fasta);
+
+            $title = clip_utf8($wt['label'], 40) . ' · ' . (count($parsed['records']) - 1)
+                   . ' constructs · window ' . $window;
+            record_user_job('champ', $jobId, $title, '/champ?job=' . $jobId);
+            if (function_exists('session_write_close')) @session_write_close();
+
+            // Which tracks may be READ as calls is the web layer's decision, made
+            // here on the REFERENCE and passed in, so the panel core never has to
+            // re-derive policy that lives in this file. See champ_panel.py.
+            $probe  = ['n' => strlen($wt['seq']), 'window' => $window, 'evolutionary_available' => false];
+            $policy = [];
+            foreach (PANEL_TRACKS as $k) {
+                $policy[$k] = track_unavailable($k, $probe) ? 'unavailable'
+                            : (track_profile_only($k, $probe) ? 'profile_only' : 'calls');
+            }
+
+            $panelResult = run_panel_core([
+                'records'        => array_map(fn($r) => ['name' => $r['label'], 'seq' => $r['seq']], $parsed['records']),
+                'window'         => $window,
+                'min_region_len' => min_region_len($window),
+                'v2_min_len'     => V2_MIN_LEN,
+                'epsilon'        => PANEL_EPSILON,
+                'min_identity'   => PANEL_MIN_IDENTITY,
+                'peptide_mode'   => peptide_mode($probe),
+                'track_policy'   => $policy,
+                'alignment_out'  => "$jobdir/alignment.fasta",
+            ]);
+            $panelResult['skipped'] = $parsed['skipped'];
+            $panelResult['file']    = $panelFile;
+            $panelResult['at']      = date('c');
+            @file_put_contents("$jobdir/panel.json", json_encode($panelResult, JSON_UNESCAPED_SLASHES));
+            update_user_job_status('champ', $jobId, 'completed', '/champ?job=' . $jobId);
+
+            header('Location: ?job=' . $jobId, true, 303);
+            exit;
         }
 
         if (strlen($sequence) < max(MIN_LEN, $window)) {
@@ -698,7 +1101,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 if ($data === null && isset($_GET['job'])) {
     $jobId = (string)$_GET['job'];
     $dir   = job_dir($jobId);
-    $raw   = $dir ? @file_get_contents("$dir/result.json") : false;
+
+    // A panel job renders either the panel itself or, with ?seq=, one of its
+    // constructs through the ordinary single-sequence report.
+    $praw = $dir ? @file_get_contents("$dir/panel.json") : false;
+    $pd   = $praw ? json_decode($praw, true) : null;
+    if (is_array($pd)) {
+        $panel = $pd;
+        $form['window'] = (int)$pd['window'];
+        if (isset($_GET['seq']) && ctype_digit((string)$_GET['seq'])) {
+            try {
+                $panelSeq = (int)$_GET['seq'];
+                $data = panel_single($pd, $dir, $panelSeq);
+            } catch (Throwable $e) {
+                $panelSeq = null;
+                $error = $e->getMessage();
+            }
+        }
+    }
+
+    $raw   = ($dir && $panel === null) ? @file_get_contents("$dir/result.json") : false;
     $d     = $raw ? json_decode($raw, true) : null;
     if (is_array($d)) {
         // Jobs stored before the evolutionary track existed carry none of these
@@ -711,7 +1133,9 @@ if ($data === null && isset($_GET['job'])) {
         }
         $data = $d; $form['window'] = (int)$d['window'];
     }
-    else { $error = 'That result is no longer available. Results are kept for 7 days.'; $jobId = ''; }
+    elseif ($panel === null) {
+        $error = 'That result is no longer available. Results are kept for 7 days.'; $jobId = '';
+    }
 }
 
 $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
@@ -829,6 +1253,13 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
  tbody tr:hover{background:var(--pt-soft)}
  .mono{font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace}
 
+ /* Verdict chip, used by the construct-panel table and comparison note. Colour
+    lives on the border and the text rather than in a fill, because a panel table
+    is a wall of them and filled badges at that density read as a heat map that
+    is competing with the actual heat map above. */
+ .chip{display:inline-block;font-size:12px;font-weight:600;line-height:1.5;padding:2px 9px;
+   border:1px solid;border-radius:999px;white-space:nowrap;background:#fff}
+
  /* One row, one column per track, however many TRACKS declares. auto-fit with a
     290px floor could only fit three of the four inside main's 1120px, so the
     fourth wrapped alone and the row read as 3+1 rather than as one set of four.
@@ -945,7 +1376,7 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
          report, and a "New run" button at the bottom is a clearer exit than a
          form competing with the results. On an error $data is null, so the form
          stays up with the user's input intact for a retry. */ ?>
-<?php if (!$data): ?>
+<?php if (!$data && !$panel): ?>
 <form class="card" method="post" enctype="multipart/form-data" id="f">
   <div class="tabs" role="tablist">
     <button type="button" role="tab" data-src="paste"   aria-selected="true">Paste sequence</button>
@@ -965,8 +1396,14 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
   </div>
 
   <div data-pane="file" hidden>
-    <label for="fasta">FASTA file (single record, max 1 MB)</label>
+    <label for="fasta">FASTA file (one sequence, or a panel of constructs, max 2 MB)</label>
     <input type="file" id="fasta" name="fasta" accept=".fasta,.fa,.faa,.fas,.seq,.txt">
+    <p class="muted" style="margin:8px 0 0">A single record is analysed on its own, exactly as a pasted sequence is.
+      <strong>Two records or more are read as a panel of constructs of one protein:</strong> the first record is
+      taken as the wild type, every other record is aligned to it, and the report shows what the differences did to
+      the aggregation pattern, in wild-type residue numbering. Up to <?= number_format(PANEL_MAX_RECORDS) ?> records,
+      a reference of up to <?= number_format(PANEL_MAX_WT_LEN) ?> residues, and
+      <?= number_format(PANEL_MAX_TOTAL) ?> residues in total.</p>
   </div>
 
   <div data-pane="uniprot" hidden>
@@ -994,7 +1431,7 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
          page there is nothing to get in the way of, so it stays open and keeps
          its <h2>. The body is written once and only the wrapper differs. */ ?>
 <div class="card">
-<?php if ($data): ?>
+<?php if ($data || $panel): ?>
   <details class="fold">
     <summary>What each track predicts<span class="hint">reference</span></summary>
 <?php else: ?>
@@ -1017,10 +1454,706 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
     input, not just a sequence. Sequence-only scores are mathematically capped at AUC 0.5 on that task. A
     structure-aware tab is planned; the tracks above are all sequence-based.</p>
   </details>
-<?php if ($data): ?>
+<?php if ($data || $panel): ?>
   </details>
 <?php endif; ?>
 </div>
+
+<?php if ($panel && $panelSeq === null): ?>
+<?php
+  /* ---------------------------------------------------------------- panel view
+     A multi-record FASTA is read as a panel of CONSTRUCTS of one protein: the
+     first record is the reference, every other record is compared against it,
+     and everything is reported in reference numbering. What the reader wants to
+     know is not what each construct scores but whether the places where it
+     differs from the reference changed the aggregation pattern, so the whole
+     view is differential. */
+  $pw       = $panel['wt'];
+  $pn       = (int)$pw['n'];
+  $pWindow  = (int)$panel['window'];
+  $pEps     = (float)$panel['epsilon'];
+  $pMinLen  = (int)$panel['min_region_len'];
+  $pPeptide = !empty($panel['peptide_mode']);
+  $vars     = $panel['variants'];
+
+  // Tally by the strongest verdict any track gives a construct. Rows the core
+  // could not compare are counted apart rather than folded into "no change",
+  // which would be a claim about them that was never made.
+  $tally = ['calls' => 0, 'score' => 0, 'none' => 0, 'nc' => 0];
+  foreach ($vars as $v) {
+      if (empty($v['comparable'])) { $tally['nc']++; continue; }
+      $r = (int)($v['rank'] ?? 0);
+      if ($r >= 2)      $tally['calls']++;
+      elseif ($r === 1) $tally['score']++;
+      else              $tally['none']++;
+  }
+
+  // Browser payload. Short keys and the sparse difference only: a panel of 1000
+  // constructs would otherwise ship several megabytes of zeros to say that
+  // nothing happened outside the mutated windows.
+  $ptracks = [];
+  foreach (PANEL_TRACKS as $k) {
+      $t = $pw['tracks'][$k];
+      $ptracks[] = [
+          'key' => $k, 'label' => TRACKS[$k]['label'], 'colour' => TRACKS[$k]['colour'],
+          'policy' => $t['policy'], 'score' => $t['score'], 'threshold' => $t['threshold'],
+          'segments' => $t['segments'], 'short_runs' => $t['short_runs'],
+          'peptide' => $t['peptide'],
+      ];
+  }
+  $pvars = [];
+  foreach ($vars as $v) {
+      $marks = [];
+      foreach (($v['diffs'] ?? []) as $d) {
+          if ($d['type'] === 'sub')      $marks[] = [$d['wt_pos'], $d['wt_pos'], 0];
+          elseif ($d['type'] === 'del')  $marks[] = [$d['wt_start'], $d['wt_end'], 1];
+          else                           $marks[] = [max(1, (int)$d['after_wt']), max(1, (int)$d['after_wt']), 2];
+      }
+      $row = [
+          'i' => $v['i'], 'name' => $v['name'], 'n' => $v['n'],
+          'ok' => !empty($v['comparable']),
+          'reason' => $v['reason'] ?? '',
+          'id' => $v['identity'], 'cov' => $v['coverage'],
+          'lab' => $v['diff_label'] ?? '', 'marks' => $marks,
+          'del' => $v['deleted'] ?? [], 'rank' => $v['rank'] ?? 0,
+          'md' => $v['max_abs_delta'] ?? 0,
+      ];
+      $row['t'] = [];
+      foreach (PANEL_TRACKS as $k) {
+          $t = $v['tracks'][$k] ?? null;
+          if (!$t) continue;
+          $row['t'][$k] = [
+              'v' => $t['verdict'], 'm' => $t['max_abs_delta'], 'p' => $t['max_delta_pos'],
+              'g' => isset($t['gained']) ? count($t['gained']) : 0,
+              'l' => isset($t['lost']) ? count($t['lost']) : 0,
+              's' => isset($t['shifted']) ? count($t['shifted']) : 0,
+              'o' => isset($t['outside']) ? count($t['outside']) : 0,
+              'ins' => isset($t['insertion_segments']) ? count($t['insertion_segments']) : 0,
+              'd' => $t['delta'],
+          ];
+          if ($pPeptide && isset($t['peptide_delta'])) {
+              $row['t'][$k]['pd'] = $t['peptide_delta'];
+              $row['t'][$k]['pv'] = $t['var_peptide'];
+          }
+      }
+      // Cast so a construct with no comparable tracks encodes as {} rather than
+      // [], which the browser would then index numerically instead of by key.
+      $row['t'] = (object)$row['t'];
+      $pvars[] = $row;
+  }
+?>
+<div class="card">
+  <div class="row" style="justify-content:space-between;align-items:baseline">
+    <div>
+      <label style="margin:0">Construct panel</label>
+      <p class="muted" style="margin:2px 0 0">
+        <?= $h($pw['name']) ?> · <?= $pn ?> residues · <?= count($vars) ?> construct<?= count($vars) === 1 ? '' : 's' ?>
+        · window <?= $pWindow ?><?= $pPeptide ? ' · scored as whole peptides' : '' ?>
+        <?= $panel['file'] ? ' · ' . $h($panel['file']) : '' ?>
+      </p>
+    </div>
+    <div style="flex:0 0 auto">
+      <a class="btn sec" href="?job=<?= $h($jobId) ?>&amp;dl=summary">Summary CSV</a>
+      <a class="btn sec" href="?job=<?= $h($jobId) ?>&amp;dl=aln">Alignment</a>
+      <a class="btn sec" href="?job=<?= $h($jobId) ?>&amp;dl=panel">Panel JSON</a>
+    </div>
+  </div>
+
+  <div class="verdict" style="margin-top:18px">
+    <div<?= $tally['calls'] ? '' : ' class="none"' ?>>
+      <div class="k"><i style="background:#d55e00"></i>Segment calls changed</div>
+      <b><?= $tally['calls'] ?></b>
+      <div class="sub">a segment gained, lost or moved on at least one track</div>
+    </div>
+    <div<?= $tally['score'] ? '' : ' class="none"' ?>>
+      <div class="k"><i style="background:#e69f00"></i>Score moved only</div>
+      <b><?= $tally['score'] ?></b>
+      <div class="sub">profile moved by <?= number_format($pEps, 2) ?> or more, same calls</div>
+    </div>
+    <div<?= $tally['none'] ? '' : ' class="none"' ?>>
+      <div class="k"><i style="background:#8aa2b5"></i>No change</div>
+      <b><?= $tally['none'] ?></b>
+      <div class="sub">nothing moved by the reporting threshold</div>
+    </div>
+    <?php if ($tally['nc']): ?>
+    <div>
+      <div class="k"><i style="background:#b6c3ce"></i>Not compared</div>
+      <b><?= $tally['nc'] ?></b>
+      <div class="sub">too different from the reference to align against it</div>
+    </div>
+    <?php endif; ?>
+  </div>
+
+  <p class="muted" style="margin:14px 0 0">
+    Difference matrix per track:
+    <?php foreach (PANEL_TRACKS as $k): ?>
+      <a href="?job=<?= $h($jobId) ?>&amp;dl=delta&amp;track=<?= $h($k) ?>"><?= $h(TRACKS[$k]['label']) ?></a><?= $k === PANEL_TRACKS[count(PANEL_TRACKS) - 1] ? '' : ' · ' ?>
+    <?php endforeach; ?>
+    (reference positions down, constructs across; an empty cell is a residue the construct does not have, which is not the same as a zero).
+  </p>
+
+  <?php
+    $ast = $panel['aligner']['stats'] ?? [];
+    $aerr = $panel['aligner']['error'] ?? null;
+  ?>
+  <p class="muted" style="margin:8px 0 0">
+    Alignment: <?= (int)($ast['positional'] ?? 0) ?> compared position by position,
+    <?= (int)($ast['trivial'] ?? 0) ?> resolved as a pure insertion or deletion,
+    <?= (int)($ast['needle'] ?? 0) ?> aligned with EMBOSS needle<?= (int)($ast['unaligned'] ?? 0) ? ', ' . (int)$ast['unaligned'] . ' not aligned' : '' ?>.
+    Identity is measured over the residues a construct and the reference share, so neither a truncation nor an
+    internal deletion counts against it; coverage reports those separately.
+  </p>
+  <?php if ($aerr): ?>
+    <div class="err" style="margin-top:12px">The aligner could not be run (<?= $h($aerr) ?>), so constructs
+      that need a real alignment are listed but not compared. Straight truncations and insertions are unaffected.</div>
+  <?php endif; ?>
+
+  <?php if (!empty($panel['skipped'])): ?>
+    <details style="margin-top:12px">
+      <summary><?= count($panel['skipped']) ?> record<?= count($panel['skipped']) === 1 ? '' : 's' ?> skipped</summary>
+      <p class="muted" style="margin:8px 0">One unusable record does not fail a panel. These were set aside and
+        everything else was analysed.</p>
+      <table><thead><tr><th>Record</th><th>Name</th><th>Why</th></tr></thead><tbody>
+      <?php foreach ($panel['skipped'] as $s): ?>
+        <tr><td><?= (int)$s['i'] + 1 ?></td><td><?= $h($s['label']) ?></td><td><?= $h($s['reason']) ?></td></tr>
+      <?php endforeach; ?>
+      </tbody></table>
+    </details>
+  <?php endif; ?>
+</div>
+
+<div class="card">
+  <div class="row" style="justify-content:space-between;align-items:baseline">
+    <div>
+      <label style="margin:0">Reference</label>
+      <p class="muted" style="margin:2px 0 0"><?= $h($pw['name']) ?>, record 1. Every position below is numbered
+        against this sequence.</p>
+    </div>
+    <div style="flex:0 0 auto"><a class="btn sec" href="?job=<?= $h($jobId) ?>&amp;seq=0">Full report for the reference</a></div>
+  </div>
+  <div class="verdict" style="margin-top:18px">
+    <?php foreach (PANEL_TRACKS as $k):
+      $t = $pw['tracks'][$k];
+      $nk = $t['policy'] === 'calls' ? count($t['segments']) : 0; ?>
+      <div<?= $nk ? '' : ' class="none"' ?>>
+        <div class="k"><i style="background:<?= $h(TRACKS[$k]['colour']) ?>"></i><?= $h(TRACKS[$k]['label']) ?></div>
+        <?php if ($t['policy'] === 'unavailable'): ?>
+          <b>Not applicable</b><div class="sub">below <?= V2_MIN_LEN ?> residues</div>
+        <?php elseif ($t['policy'] === 'profile_only'): ?>
+          <b>Profile only</b><div class="sub">no calibrated threshold at this length, compared on the profile alone</div>
+        <?php elseif ($pPeptide): ?>
+          <b><?= number_format((float)$t['peptide'], 3) ?></b>
+          <div class="sub">whole-peptide score, threshold <?= number_format((float)$t['threshold'], 3) ?></div>
+        <?php else: ?>
+          <b><?= $nk ?> segment<?= $nk === 1 ? '' : 's' ?></b>
+          <div class="sub"><?= $nk ? 'in the reference' : 'none above threshold for ' . $pMinLen . '+ residues' ?></div>
+        <?php endif; ?>
+      </div>
+    <?php endforeach; ?>
+  </div>
+</div>
+
+<div class="card">
+  <div class="row" style="justify-content:space-between;align-items:flex-end">
+    <div>
+      <label style="margin:0">Difference map</label>
+      <p class="muted" style="margin:2px 0 0">One row per construct, reference position across. Colour is the change
+        in score against the reference: <b style="color:#d55e00">warmer</b> where the construct scores higher,
+        <b style="color:#0072b2">cooler</b> where it scores lower, blank where the residue is unchanged and hatched
+        grey where the construct does not have that residue at all.</p>
+    </div>
+    <div style="flex:0 0 auto;min-width:230px">
+      <label for="hmtrack">Track</label>
+      <select id="hmtrack">
+        <?php foreach (PANEL_TRACKS as $k): ?>
+          <option value="<?= $h($k) ?>"><?= $h(TRACKS[$k]['label']) ?></option>
+        <?php endforeach; ?>
+      </select>
+    </div>
+  </div>
+  <div id="hmwrap" style="margin-top:14px;border:1px solid var(--pt-line);border-radius:10px 10px 0 0;border-bottom:0;overflow:auto;max-height:520px;background:#fff">
+    <canvas id="heat" style="display:block;cursor:crosshair"></canvas>
+  </div>
+  <!-- The ruler is a SEPARATE canvas outside the scroll box, so it stays put
+       while a tall map scrolls. Both are laid out at the same width and share
+       the same left gutter, which is what keeps them aligned. -->
+  <div style="border:1px solid var(--pt-line);border-top:0;border-radius:0 0 10px 10px;background:#fff">
+    <canvas id="heataxis" style="display:block"></canvas>
+  </div>
+  <div class="row" style="margin-top:10px;justify-content:space-between;align-items:center">
+    <div class="muted" id="hmscale"></div>
+    <div class="muted" id="hmhover" style="font-family:ui-monospace,Menlo,monospace">&nbsp;</div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="row" style="justify-content:space-between;align-items:flex-end">
+    <div>
+      <label style="margin:0">Construct against the reference</label>
+      <p class="muted" style="margin:2px 0 0">Grey is the reference, colour is the construct, in reference
+        numbering. Vertical bands mark where the two sequences differ.</p>
+    </div>
+    <div style="flex:0 0 auto;min-width:320px">
+      <label for="cmpsel">Construct</label>
+      <select id="cmpsel"></select>
+    </div>
+  </div>
+  <div style="position:relative;height:320px;margin-top:14px"><canvas id="cmpchart"></canvas></div>
+  <div id="cmpnote" style="margin-top:12px"></div>
+  <p style="margin-top:12px">
+    <a class="btn sec" id="cmpopen" href="#">Full report for this construct</a>
+    <a class="btn sec" id="cmpcsv" href="#">Its per-residue CSV</a>
+  </p>
+</div>
+
+<div class="card">
+  <div class="row" style="justify-content:space-between;align-items:flex-end">
+    <div>
+      <label style="margin:0">All constructs</label>
+      <p class="muted" style="margin:2px 0 0">Click a row to load it into the chart above.</p>
+    </div>
+    <div style="flex:1 1 220px;max-width:320px">
+      <label for="pfilter">Filter by name or difference</label>
+      <input type="text" id="pfilter" placeholder="A30P, del, ...">
+    </div>
+    <div style="flex:0 0 auto;min-width:220px">
+      <label for="psort">Sort</label>
+      <select id="psort">
+        <option value="file">File order</option>
+        <option value="effect">Largest effect first</option>
+        <option value="delta">Largest score change first</option>
+        <option value="name">Name</option>
+        <option value="len">Length</option>
+      </select>
+    </div>
+  </div>
+  <div style="overflow-x:auto;margin-top:14px">
+    <table id="ptable">
+      <thead><tr>
+        <th>#</th><th>Construct</th><th>Length</th><th>Identity</th><th>Coverage</th><th>Differences</th>
+        <?php foreach (PANEL_TRACKS as $k): ?>
+          <th><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:<?= $h(TRACKS[$k]['colour']) ?>"></span>
+            <?= $h(TRACKS[$k]['label']) ?></th>
+        <?php endforeach; ?>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <p class="muted" id="pcount" style="margin:10px 0 0"></p>
+</div>
+
+<div class="card">
+  <details class="fold">
+    <summary>How to read a construct panel<span class="hint">reference</span></summary>
+    <p class="muted" style="margin:0 0 10px"><strong>A score change is always local. A call change need not be.</strong>
+      Every track is a mean over a sliding window, so a substitution at position p can only move the profile
+      inside p ± <?= (int)floor($pWindow / 2) ?> residues, and an indel only around its own junction. If the map above shows colour far from
+      any difference, that is a bug rather than biology. Segment calls are different: a difference that lands inside
+      a run above threshold can split it in two, and each half may then fall below the <?= $pMinLen ?>-residue minimum, so a
+      segment can be lost at positions whose score never moved. Both are reported, separately, for that reason.</p>
+    <p class="muted" style="margin:0 0 10px"><strong>Lost is not the same as absent.</strong> A reference segment that
+      falls outside the stretch a construct covers is counted as outside the construct, not as lost. Only a segment
+      inside the covered stretch that is no longer called counts as lost.</p>
+    <p class="muted" style="margin:0 0 10px"><strong>Insertions have no reference coordinates.</strong> Residues a
+      construct has and the reference does not cannot appear on a reference axis, so they are not in the map or the
+      difference matrix. Where a segment is called inside one it is counted in the table and named in the chart
+      note, and the construct's own full report shows it in its own numbering.</p>
+    <p class="muted" style="margin:0"><strong>The evolutionary track is not run on a panel.</strong> It only covers
+      the 323 sequences with a cached UniRef50 profile, so on a set of constructs it would report Not available for
+      every row. The three tracks above are computed for every record.</p>
+  </details>
+</div>
+
+<script id="champ-panel-data" type="application/json"><?= json_encode([
+    'n' => $pn, 'sequence' => $pw['sequence'], 'name' => $pw['name'],
+    'window' => $pWindow, 'eps' => $pEps, 'minLen' => $pMinLen,
+    'peptide' => $pPeptide, 'job' => $jobId,
+    'tracks' => $ptracks, 'variants' => $pvars,
+    'verdicts' => VERDICTS,
+], JSON_UNESCAPED_SLASHES) ?></script>
+<script>
+(function(){
+  var P = JSON.parse(document.getElementById('champ-panel-data').textContent);
+  var TR = {}; P.tracks.forEach(function(t){ TR[t.key] = t; });
+  var TONE = { ok:'#8aa2b5', warn:'#e69f00', up:'#d55e00', down:'#0072b2', na:'#b6c3ce' };
+
+  function chip(key){
+    var v = P.verdicts[key] || { label: key, tone: 'na', why: '' };
+    return '<span class="chip" style="border-color:' + TONE[v.tone] + ';color:' + TONE[v.tone]
+         + '" title="' + v.why.replace(/"/g,'&quot;') + '">' + v.label + '</span>';
+  }
+  function fmt(x){ return (x >= 0 ? '+' : '') + x.toFixed(3); }
+
+  // Dense difference for one construct on one track, rebuilt from the sparse
+  // form. null where the construct has no such residue, so the line breaks
+  // there instead of being drawn through a deletion at zero.
+  function dense(v, key){
+    var t = v.t[key], out = new Array(P.n).fill(0), i, r;
+    if (!t) return null;
+    for (i = 0; i < t.d.pos.length; i++) out[t.d.pos[i] - 1] = t.d.val[i];
+    for (i = 0; i < v.del.length; i++){
+      r = v.del[i];
+      for (var x = r[0]; x <= r[1]; x++) out[x - 1] = null;
+    }
+    return out;
+  }
+
+  /* ------------------------------------------------------------- heat map */
+  var heat = document.getElementById('heat');
+  var hctx = heat.getContext('2d');
+  var rows = P.variants.filter(function(v){ return v.ok; });
+  var order = rows.slice();
+  var hmTrack = P.tracks[0].key;
+
+  function scaleFor(key){
+    var m = 0;
+    rows.forEach(function(v){ if (v.t[key] && v.t[key].m > m) m = v.t[key].m; });
+    return Math.max(0.1, Math.ceil(m * 20) / 20);
+  }
+
+  function drawHeat(){
+    var key = hmTrack, n = P.n, R = order.length;
+    if (!R){ heat.width = 10; heat.height = 10; return; }
+    var max = scaleFor(key);
+    // Built at one pixel per residue per construct and then scaled up, which is
+    // both faster than a fillRect per cell and exact: no cell can be dropped
+    // between pixels the way per-cell rounding drops them.
+    var img = hctx.createImageData(n, R);
+    var D = img.data;
+    for (var r = 0; r < R; r++){
+      var v = order[r], t = v.t[key];
+      var gap = new Uint8Array(n + 1);
+      v.del.forEach(function(g){ for (var x = g[0]; x <= g[1]; x++) gap[x] = 1; });
+      var d = new Float32Array(n);
+      if (t) for (var i = 0; i < t.d.pos.length; i++) d[t.d.pos[i] - 1] = t.d.val[i];
+      for (var c = 0; c < n; c++){
+        var o = (r * n + c) * 4, R8 = 255, G8 = 255, B8 = 255;
+        if (gap[c + 1]){
+          var hatch = ((c + r) % 4 === 0) ? 198 : 232;      // hatched, not solid:
+          R8 = G8 = B8 = hatch;                              // "no residue", not "no change"
+        } else if (d[c] !== 0){
+          var f = Math.min(1, Math.abs(d[c]) / max);
+          if (d[c] > 0){ R8 = 255; G8 = Math.round(255 - 160 * f); B8 = Math.round(255 - 245 * f); }
+          else         { R8 = Math.round(255 - 255 * f); G8 = Math.round(255 - 141 * f); B8 = 255; }
+        }
+        D[o] = R8; D[o+1] = G8; D[o+2] = B8; D[o+3] = 255;
+      }
+    }
+    var off = document.createElement('canvas');
+    off.width = n; off.height = R;
+    off.getContext('2d').putImageData(img, 0, 0);
+
+    var wrap = document.getElementById('hmwrap');
+    var W = Math.max(320, wrap.clientWidth - 2);
+    var rowH = R <= 40 ? 14 : (R <= 120 ? 6 : (R <= 400 ? 3 : 2));
+    // A name gutter only where a row is tall enough to write in. Past that the
+    // map is a survey rather than a list, and the hover readout and the table
+    // below name the rows instead.
+    var gut = rowH >= 12 ? Math.min(220, Math.round(W * 0.22)) : 0;
+    heat.width = W; heat.height = R * rowH;
+    heat.style.width = W + 'px'; heat.style.height = (R * rowH) + 'px';
+    hctx.imageSmoothingEnabled = false;
+    hctx.clearRect(0, 0, W, heat.height);
+    hctx.drawImage(off, 0, 0, n, R, gut, 0, W - gut, R * rowH);
+    if (gut){
+      hctx.fillStyle = '#5a7184';
+      hctx.font = '11.5px Inter, system-ui, sans-serif';
+      hctx.textAlign = 'right'; hctx.textBaseline = 'middle';
+      for (var q = 0; q < R; q++){
+        var nm = order[q].name;
+        while (nm.length > 4 && hctx.measureText(nm).width > gut - 14) nm = nm.slice(0, -2) + '\u2026';
+        hctx.fillText(nm, gut - 8, q * rowH + rowH / 2);
+      }
+      hctx.strokeStyle = '#e3ebf2'; hctx.lineWidth = 1;
+      hctx.beginPath(); hctx.moveTo(gut - 0.5, 0); hctx.lineTo(gut - 0.5, R * rowH); hctx.stroke();
+    }
+    heat._rowH = rowH; heat._max = max; heat._gut = gut; heat._W = W;
+    drawAxis(W, gut, n);
+    document.getElementById('hmscale').innerHTML =
+      'Scale: &minus;' + max.toFixed(2) + ' to +' + max.toFixed(2) + ' on ' + TR[key].label
+      + ' · ' + R + ' construct' + (R === 1 ? '' : 's') + ' · ' + n + ' reference positions'
+      + (rowH <= 3 ? ' · rows are ' + rowH + ' px, scroll for the rest' : '');
+  }
+
+  // Residue ruler under the map. Ticks land on round numbers rather than on
+  // even divisions of the width, because a reader matching a band to a mutation
+  // is looking for "around 60", not for "the 37th of 500".
+  function drawAxis(W, gut, n){
+    var ax = document.getElementById('heataxis'), c = ax.getContext('2d');
+    var H = 24;
+    ax.width = W; ax.height = H; ax.style.width = W + 'px'; ax.style.height = H + 'px';
+    c.clearRect(0, 0, W, H);
+    var plot = W - gut;
+    // How many labels fit, at roughly 90 px each, then round the interval to a
+    // 1/2/5 x power of ten so the numbers read as residue landmarks.
+    var target = Math.max(3, Math.round(plot / 90));
+    var raw = n / target, pow = Math.pow(10, Math.floor(Math.log10(raw)));
+    var step = pow * (raw / pow >= 5 ? 5 : raw / pow >= 2 ? 2 : 1);
+    c.fillStyle = '#5a7184'; c.strokeStyle = '#c3d2df'; c.lineWidth = 1;
+    c.font = '11px Inter, system-ui, sans-serif';
+    c.textAlign = 'center'; c.textBaseline = 'top';
+    for (var x = step; x <= n; x += step){
+      var px = gut + (x - 0.5) / n * plot;
+      c.beginPath(); c.moveTo(px + 0.5, 0); c.lineTo(px + 0.5, 5); c.stroke();
+      // The last tick sits at the very edge, where a centred label loses its
+      // final digit to the canvas boundary.
+      var half = c.measureText(String(x)).width / 2;
+      c.textAlign = px + half > W - 1 ? 'right' : 'center';
+      c.fillText(String(x), px + half > W - 1 ? W - 1 : px, 7);
+      c.textAlign = 'center';
+    }
+    c.beginPath(); c.moveTo(gut + 0.5, 0); c.lineTo(gut + 0.5, 5); c.stroke();
+    c.textAlign = 'left'; c.fillText('1', gut + 2, 7);
+  }
+
+  function heatHit(ev){
+    if (!heat._rowH || !order.length) return null;
+    var b = heat.getBoundingClientRect();
+    var gut = heat._gut * (b.width / heat._W);
+    if (ev.clientX - b.left < gut) return null;
+    var r = Math.floor((ev.clientY - b.top) / (heat._rowH * (b.height / heat.height)));
+    var c = Math.floor((ev.clientX - b.left - gut) / (b.width - gut) * P.n) + 1;
+    if (r < 0 || r >= order.length || c < 1 || c > P.n) return null;
+    return { v: order[r], pos: c };
+  }
+  heat.addEventListener('mousemove', function(ev){
+    var hit = heatHit(ev), el = document.getElementById('hmhover');
+    if (!hit){ el.innerHTML = '&nbsp;'; return; }
+    var t = hit.v.t[hmTrack], d = 0, gapped = false;
+    hit.v.del.forEach(function(g){ if (hit.pos >= g[0] && hit.pos <= g[1]) gapped = true; });
+    if (t) for (var i = 0; i < t.d.pos.length; i++) if (t.d.pos[i] === hit.pos) d = t.d.val[i];
+    el.textContent = hit.v.name + ' · ' + P.sequence[hit.pos - 1] + hit.pos + ' · '
+      + (gapped ? 'not present in this construct' : (d ? fmt(d) : 'no change'));
+  });
+  heat.addEventListener('mouseleave', function(){ document.getElementById('hmhover').innerHTML = '&nbsp;'; });
+  heat.addEventListener('click', function(ev){
+    var hit = heatHit(ev);
+    if (hit) select(hit.v.i);
+  });
+  document.getElementById('hmtrack').addEventListener('change', function(){
+    hmTrack = this.value; drawHeat();
+  });
+
+  /* ---------------------------------------------------------- comparison */
+  var sel = document.getElementById('cmpsel');
+  P.variants.forEach(function(v){
+    var o = document.createElement('option');
+    o.value = v.i;
+    o.textContent = v.name + (v.ok ? '' : ' (not compared)') + ' · ' + v.lab;
+    sel.appendChild(o);
+  });
+  var chart = null, current = P.variants.length ? P.variants[0].i : null;
+
+  function byIndex(i){
+    for (var k = 0; k < P.variants.length; k++) if (P.variants[k].i === i) return P.variants[k];
+    return null;
+  }
+
+  // Bands mark where the two SEQUENCES differ. Deletions are drawn grey and
+  // substitutions in the track colour, so the eye can tell "this residue is
+  // different" from "this residue is gone" without reading the table.
+  var diffBands = {
+    id: 'diffbands',
+    beforeDatasetsDraw: function(c){
+      var v = byIndex(current); if (!v) return;
+      var xa = c.scales.x, ya = c.scales.y, ctx = c.ctx;
+      var step = P.n > 1 ? (xa.getPixelForValue(1) - xa.getPixelForValue(0)) : 0;
+      ctx.save();
+      v.marks.forEach(function(m){
+        var x1 = xa.getPixelForValue(m[0] - 1) - step / 2;
+        var x2 = xa.getPixelForValue(m[1] - 1) + step / 2;
+        ctx.fillStyle = m[2] === 1 ? '#7c8794' : (m[2] === 2 ? '#009e73' : '#d55e00');
+        ctx.globalAlpha = m[2] === 1 ? 0.16 : 0.22;
+        ctx.fillRect(Math.max(xa.left, x1), ya.top,
+                     Math.max(2, Math.min(xa.right, x2) - Math.max(xa.left, x1)), ya.bottom - ya.top);
+      });
+      ctx.restore();
+    }
+  };
+
+  // Whether a construct CROSSES the threshold is the question the segment
+  // verdicts answer in words; drawing the line says it in the same picture.
+  // Omitted for a profile-only track, which has no calibrated threshold to draw.
+  function thresholdRule(t){
+    return { id: 'thr', afterDatasetsDraw: function(c){
+      if (t.policy !== 'calls' || !t.threshold) return;
+      var ya = c.scales.y, xa = c.scales.x, ctx = c.ctx;
+      var y = ya.getPixelForValue(t.threshold);
+      if (y < ya.top || y > ya.bottom) return;
+      ctx.save();
+      ctx.strokeStyle = t.colour; ctx.globalAlpha = 0.55;
+      ctx.setLineDash([2, 4]); ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(xa.left, y); ctx.lineTo(xa.right, y); ctx.stroke();
+      ctx.setLineDash([]); ctx.globalAlpha = 0.9;
+      ctx.fillStyle = t.colour; ctx.font = '11px Inter, system-ui, sans-serif';
+      ctx.textAlign = 'right'; ctx.textBaseline = 'bottom';
+      ctx.fillText('threshold ' + t.threshold.toFixed(3), xa.right - 4, y - 2);
+      ctx.restore();
+    }};
+  }
+
+  function draw(){
+    var v = byIndex(current); if (!v) return;
+    var key = hmTrack, t = TR[key];
+    if (typeof Chart === 'undefined'){
+      document.getElementById('cmpchart').parentNode.innerHTML =
+        '<div style="border:1px dashed #c3d2df;border-radius:8px;padding:20px;color:#5b6b7c;font-size:14px;'
+        + 'height:100%;display:flex;align-items:center;justify-content:center;text-align:center">'
+        + 'The plotting library could not be loaded, so this comparison chart is unavailable.<br>'
+        + 'The difference map, the table and the downloads are unaffected.</div>';
+      return;
+    }
+    var wt = t.score.map(function(x){ return x; });
+    var d = v.ok ? dense(v, key) : null;
+    var vs = d ? wt.map(function(x, i){ return d[i] === null ? null : +(x + d[i]).toFixed(4); }) : [];
+    var labels = wt.map(function(_, i){ return i + 1; });
+
+    if (chart) chart.destroy();
+    chart = new Chart(document.getElementById('cmpchart'), {
+      type: 'line',
+      data: { labels: labels, datasets: [
+        // The reference is dashed and mid-grey rather than pale: where the two
+        // curves separate is exactly where the reader is looking, and a faint
+        // line loses that contest against the coloured one drawn over it.
+        { label: 'Reference', data: wt, borderColor: '#7f96ab', borderWidth: 1.6,
+          pointRadius: 0, tension: 0.18, borderDash: [4, 3] },
+        { label: v.name, data: vs, borderColor: t.colour, borderWidth: 1.8,
+          pointRadius: 0, tension: 0.18, spanGaps: false },
+        // Filled to its own zero, not drawn as a line: a difference that is zero
+        // almost everywhere reads as a second baseline when it is a line, and
+        // people take a horizontal rule across a plot for a threshold.
+        { label: 'Difference', data: d || [], borderColor: 'rgba(15,44,67,.45)',
+          backgroundColor: 'rgba(15,44,67,.22)', borderWidth: 0, fill: 'origin',
+          pointRadius: 0, tension: 0.18, yAxisID: 'y2', spanGaps: false }
+      ]},
+      options: {
+        responsive: true, maintainAspectRatio: false, animation: false,
+        interaction: { mode: 'index', intersect: false },
+        scales: {
+          x: { title: { display: true, text: 'Reference residue' }, ticks: { maxTicksLimit: 14 } },
+          y: { title: { display: true, text: t.label } },
+          y2: { position: 'right', title: { display: true, text: 'Difference' },
+                grid: { drawOnChartArea: false } }
+        },
+        plugins: {
+          legend: { position: 'top' },
+          tooltip: { callbacks: { title: function(items){
+            var i = items[0].dataIndex;
+            return 'Reference ' + P.sequence[i] + (i + 1);
+          }}}
+        }
+      },
+      plugins: [diffBands, thresholdRule(t)]
+    });
+
+    var note = document.getElementById('cmpnote');
+    if (!v.ok){
+      note.innerHTML = '<p class="muted">This record was not compared: ' + v.reason + '.</p>';
+    } else {
+      var s = v.t[key];
+      var bits = [];
+      if (!s){ bits.push('This track is not reported for this construct.'); }
+      else {
+        bits.push('<strong>' + (P.verdicts[s.v] || {label:s.v}).label + '.</strong>');
+        // In peptide mode the meaningful number is the whole-peptide score, not
+        // the largest per-residue move: below the peptide boundary the tracks
+        // report one score for the whole input and never localise inside it.
+        if (P.peptide && s.pv !== undefined){
+          bits.push('Whole-peptide score ' + s.pv.toFixed(3) + ' against the reference\'s '
+                  + (TR[key].peptide === null ? '-' : (+TR[key].peptide).toFixed(3))
+                  + ', a change of ' + fmt(s.pd) + '. The threshold is ' + TR[key].threshold.toFixed(3) + '.');
+        } else if (s.m) bits.push('Largest score change ' + fmt(s.m) + ' at reference position ' + s.p + '.');
+        else bits.push('The profile is identical to the reference everywhere they share a residue.');
+        if (s.g) bits.push(s.g + ' segment' + (s.g === 1 ? '' : 's') + ' called here that the reference does not have.');
+        if (s.l) bits.push(s.l + ' reference segment' + (s.l === 1 ? '' : 's') + ' not called in this construct.');
+        if (s.s) bits.push(s.s + ' segment boundary change' + (s.s === 1 ? '' : 's') + '.');
+        if (s.o) bits.push(s.o + ' reference segment' + (s.o === 1 ? '' : 's') + ' lie outside the stretch this construct covers, so they are not counted as lost.');
+        if (s.ins) bits.push(s.ins + ' segment' + (s.ins === 1 ? '' : 's') + ' called inside inserted residues, which have no reference position and so are not in the chart.');
+      }
+      note.innerHTML = '<p class="muted" style="margin:0">' + v.lab + ' · ' + Math.round(v.id * 1000) / 10
+        + '% identity over the residues they share · ' + Math.round(v.cov * 1000) / 10
+        + '% of the reference covered</p><p style="margin:8px 0 0">' + bits.join(' ') + '</p>';
+    }
+    document.getElementById('cmpopen').href = '?job=' + P.job + '&seq=' + v.i;
+    document.getElementById('cmpcsv').href = '?job=' + P.job + '&dl=csv&seq=' + v.i;
+  }
+
+  function select(i){
+    current = i; sel.value = String(i); draw();
+    document.getElementById('cmpsel').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+  sel.addEventListener('change', function(){ current = +this.value; draw(); });
+  document.getElementById('hmtrack').addEventListener('change', draw);
+
+  /* --------------------------------------------------------------- table */
+  var tbody = document.querySelector('#ptable tbody');
+  var keys = P.tracks.map(function(t){ return t.key; });
+
+  function render(){
+    var q = document.getElementById('pfilter').value.trim().toLowerCase();
+    var mode = document.getElementById('psort').value;
+    var list = P.variants.filter(function(v){
+      return !q || v.name.toLowerCase().indexOf(q) >= 0 || v.lab.toLowerCase().indexOf(q) >= 0;
+    });
+    if (mode === 'effect') list.sort(function(a, b){ return (b.rank - a.rank) || (b.md - a.md); });
+    else if (mode === 'delta') list.sort(function(a, b){ return b.md - a.md; });
+    else if (mode === 'name') list.sort(function(a, b){ return a.name.localeCompare(b.name); });
+    else if (mode === 'len') list.sort(function(a, b){ return b.n - a.n; });
+
+    var html = '';
+    list.forEach(function(v){
+      html += '<tr data-i="' + v.i + '" style="cursor:pointer">'
+           + '<td>' + (v.i + 1) + '</td>'
+           + '<td>' + esc(v.name) + '</td>'
+           + '<td>' + v.n + '</td>'
+           + '<td>' + (v.id === null ? '-' : (Math.round(v.id * 1000) / 10) + '%') + '</td>'
+           + '<td>' + (v.cov === null ? '-' : (Math.round(v.cov * 1000) / 10) + '%') + '</td>'
+           + '<td class="mono" style="font-size:12.5px">' + esc(v.lab) + '</td>';
+      if (!v.ok){
+        html += '<td colspan="' + keys.length + '" class="muted">not compared: ' + esc(v.reason) + '</td>';
+      } else {
+        keys.forEach(function(k){
+          var s = v.t[k];
+          if (!s){ html += '<td class="muted">-</td>'; return; }
+          // A track that cannot be read at this length gets no number under its
+          // chip: the raw difference is still in the JSON, but printing it here
+          // would look like a reading from a track that just said it has none.
+          var sub = s.v === 'unavailable' ? ''
+                  : (P.peptide && s.pd !== undefined) ? (s.pd ? fmt(s.pd) + ' peptide score' : '')
+                  : (s.m ? fmt(s.m) + ' at ' + s.p : '');
+          html += '<td>' + chip(s.v)
+               + (sub ? '<div class="muted" style="margin-top:3px">' + sub + '</div>' : '') + '</td>';
+        });
+      }
+      html += '</tr>';
+    });
+    tbody.innerHTML = html;
+    document.getElementById('pcount').textContent =
+      list.length + ' of ' + P.variants.length + ' constructs shown';
+
+    // The map follows the table, so sorting by effect puts the movers at the top
+    // of both and the two views never disagree about what row 1 is.
+    order = list.filter(function(v){ return v.ok; });
+    drawHeat();
+  }
+  function esc(s){
+    return String(s).replace(/[&<>"]/g, function(c){
+      return { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c];
+    });
+  }
+  tbody.addEventListener('click', function(ev){
+    var tr = ev.target.closest('tr');
+    if (tr && tr.dataset.i) select(+tr.dataset.i);
+  });
+  document.getElementById('pfilter').addEventListener('input', render);
+  document.getElementById('psort').addEventListener('change', render);
+
+  window.addEventListener('resize', function(){ drawHeat(); });
+  render();
+  draw();
+})();
+</script>
+<?php endif; ?>
 
 <?php if ($data): ?>
 <?php
@@ -1035,6 +2168,9 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
       $counts[$k] = $c;
   }
   $totalShort = array_sum(array_map(fn($f) => count($f['dropped']), $filt));
+  // A construct opened out of a panel is the same report, with its downloads
+  // pointing at the record rather than at a stored single result.
+  $dlSeq = $panelSeq !== null ? '&amp;seq=' . $panelSeq : '';
   // Tracks with real numeric data. An unavailable evolutionary track has no
   // score to chart/underline/shade-select — its explanation lives in the tab
   // panel below, not in these data-driven widgets.
@@ -1048,11 +2184,15 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
       <p class="muted" style="margin:2px 0 0">
         <?= $data['label'] ? $h($data['label']) . ' · ' : '' ?><?= $n ?> residues · window <?= (int)$data['window'] ?><?= $peptideMode ? ' · scored as a whole peptide' : '' ?>
         <?= $data['acc'] ? ' · ' . $h($data['acc']) : '' ?>
+        <?php if ($panelSeq !== null): ?>
+          · <?= $panelSeq === 0 ? 'the reference of a construct panel' : 'record ' . ($panelSeq + 1) . ' of a construct panel' ?>
+          · <a href="?job=<?= $h($jobId) ?>">back to the panel</a>
+        <?php endif; ?>
       </p>
     </div>
     <div style="flex:0 0 auto">
-      <a class="btn sec" href="?job=<?= $h($jobId) ?>&amp;dl=csv">Download CSV</a>
-      <a class="btn sec" href="?job=<?= $h($jobId) ?>&amp;dl=json">Download JSON</a>
+      <a class="btn sec" href="?job=<?= $h($jobId) ?>&amp;dl=csv<?= $dlSeq ?>">Download CSV</a>
+      <a class="btn sec" href="?job=<?= $h($jobId) ?>&amp;dl=json<?= $dlSeq ?>">Download JSON</a>
     </div>
   </div>
 
@@ -1406,9 +2546,21 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
 })();
 </script>
 
+<?php if ($panel && $panelSeq === null): ?>
+  <div class="card" style="text-align:center">
+    <a class="btn" href="?" style="display:inline-block;text-decoration:none">Analyse another panel</a>
+    <p class="muted" style="margin:10px 0 0">This panel stays reachable at its own link for 7 days.
+      Bookmark the address bar if you want to come back to it.</p>
+  </div>
+<?php endif; ?>
+
 <?php if ($data): ?>
   <div class="card" style="text-align:center">
-    <a class="btn" href="?" style="display:inline-block;text-decoration:none">Analyse another sequence</a>
+    <?php if ($panelSeq !== null): ?>
+      <a class="btn" href="?job=<?= $h($jobId) ?>" style="display:inline-block;text-decoration:none">Back to the construct panel</a>
+    <?php else: ?>
+      <a class="btn" href="?" style="display:inline-block;text-decoration:none">Analyse another sequence</a>
+    <?php endif; ?>
     <p class="muted" style="margin:10px 0 0">This result stays reachable at its own link for 7 days.
       Bookmark the address bar if you want to come back to it.</p>
   </div>
