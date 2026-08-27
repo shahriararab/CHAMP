@@ -194,10 +194,30 @@ printf '{"records":[{"name":"wt","seq":"KLVFFAEDVGSNKGAIIGLMVGGVV"},{"name":"m",
 # -> "diff_label":"V20P"   and a verdict per track
 ```
 
-Limits, all in `web/champ.php`: 1000 records, a reference of 2000 residues,
-500000 residues in total, 2 MB of upload. A panel of 1000 constructs of a
-500-residue protein takes about 9 s end to end, which is why the nginx block
-below raises `fastcgi_read_timeout`.
+Limits: 10000 records, a reference of 2000 residues, 5000000 residues in total,
+20 MB of upload. `web/champ.php` OWNS these (`PANEL_MAX_RECORDS`,
+`PANEL_MAX_TOTAL`, `PANEL_MAX_WT_LEN`, `MAX_UPLOAD`) and passes the three panel
+caps into the core with the request. `champ_panel.py` carries its own `MAX_*`
+constants as a fallback for direct and command-line use only.
+
+**Do not raise one without the other.** Before the caps were made
+request-driven, editing only `web/champ.php` changed the error message and
+nothing else, because the core still enforced its own hardcoded 1000. If you
+change a cap, change it in `web/champ.php`; only touch the Python constants if
+you also drive the core directly.
+
+`PANEL_MAX_TOTAL` is usually the one that binds: it divided by
+`PANEL_MAX_RECORDS` is the average record length the cap actually permits
+(today 500 aa). Raising the record count alone only ever buys more, shorter
+records. `PANEL_MAX_WT_LEN` deliberately did NOT rise with the record count,
+because alignment cost is the product of the two lengths.
+
+A panel of 10000 constructs of a 500-residue protein measures about 78 s of
+core time on proteus and produces a 17 MB `panel.json`, a 9 MB page (1.7 MB
+gzipped) and a ~200 MB PHP peak. That is why the nginx block below raises
+`fastcgi_read_timeout` AND passes a `PHP_VALUE` override for `memory_limit`,
+`upload_max_filesize` and `post_max_size`. The stock 128M `memory_limit` fatals
+on `json_decode` of the result before the page is ever built.
 
 ## 2. Job directory (NOT web-served)
 

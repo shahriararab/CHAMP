@@ -33,12 +33,12 @@ if (!function_exists('record_user_job')) {
     function update_user_job_status(...$a) {}
 }
 
-/* A construct panel of 1000 records is roughly 9 s of compute, so the ceiling is
-   raised well above what a single sequence needs. On Unix this timer does not
-   count time spent waiting on a child process anyway, which is where nearly all
-   of a panel run goes; nginx's fastcgi_read_timeout is the limit that actually
-   bites and deploy/nginx-champ.conf sets it accordingly. */
-set_time_limit(300);
+/* A construct panel at the 10000-record cap is roughly 100 s of compute, so the
+   ceiling is raised well above what a single sequence needs. On Unix this timer
+   does not count time spent waiting on a child process anyway, which is where
+   nearly all of a panel run goes; nginx's fastcgi_read_timeout is the limit that
+   actually bites and deploy/nginx-champ.conf sets it accordingly. */
+set_time_limit(900);
 
 define('JOBS_BASE', getenv('CHAMP_JOBS_DIR') ?: '/var/www/proteus-cmm/data/champ_jobs');
 define('CORE',      getenv('CHAMP_CORE')     ?: '/opt/champ/chamfinder_v2.py');
@@ -69,14 +69,25 @@ const EVO_CORE_TIMEOUT = 10;
    truncation and pure insertion cases and marks the rest not comparable, so the
    dependency is a quality-of-result one rather than a hard requirement. */
 define('PANEL_CORE', getenv('CHAMP_PANEL_CORE') ?: '/opt/champ/champ_panel.py');
-const PANEL_CORE_TIMEOUT  = 240;
-const PANEL_MAX_RECORDS   = 1000;
+/* Outer kill for the panel core. Must stay ABOVE champ_panel.py's own
+   NEEDLE_TIMEOUT (480 s) so this layer's error is the one the user sees, and
+   BELOW nginx's fastcgi_read_timeout so nginx never cuts the response off and
+   leaves a job dir with no result. The three are 480 < 600 < 900 by design. */
+const PANEL_CORE_TIMEOUT  = 600;
+const PANEL_MAX_RECORDS   = 10000;
 /* The aligner is the reason the reference has its own, lower length cap:
-   alignment cost grows with the PRODUCT of the two lengths, so a panel of 1000
-   constructs of a 2000-residue protein is already 4 x 10^9 cells. Scoring alone
-   would happily take a 10000-residue reference. */
+   alignment cost grows with the PRODUCT of the two lengths, so a panel of 10000
+   constructs of a 2000-residue protein is already 4 x 10^10 cells. Scoring alone
+   would happily take a 10000-residue reference. This cap deliberately did NOT
+   rise with the record count: raising both would turn a linear increase into a
+   quadratic one. */
 const PANEL_MAX_WT_LEN    = 2000;
-const PANEL_MAX_TOTAL     = 500000;
+/* The cap that actually binds, and the one to change if a panel is being
+   refused for a reason the record count does not explain. 5000000 residues is
+   10000 constructs of a 500-residue protein. Note the two caps coincide at that
+   point, exactly as 1000/500000 did before: raising PANEL_MAX_RECORDS without
+   raising this one only ever buys more, shorter records. */
+const PANEL_MAX_TOTAL     = 5000000;
 /* Smallest score change worth calling a change rather than rounding noise. */
 const PANEL_EPSILON       = 0.05;
 /* Identity, over the residues a construct and the reference actually share,
@@ -86,7 +97,13 @@ const PANEL_MIN_IDENTITY  = 0.40;
    323 benchmark sequences, so it would be unavailable for every construct. */
 const PANEL_TRACKS        = ['amyloid', 'v2', 'beta'];
 
-const MAX_UPLOAD   = 2097152;   // 2 MB; the residue caps bite first
+/* 20 MB. A 10000-record panel of 500-residue constructs is about 5 MB of FASTA
+   text, so this leaves room for generous headers and CRLF without letting an
+   upload through that the residue caps would only reject later. Must stay at or
+   below php.ini's upload_max_filesize and nginx's client_max_body_size, which
+   are set to 20M and 24m; PHP silently truncates a POST that exceeds its own
+   limit, so a mismatch here shows up as an empty $_FILES rather than an error. */
+const MAX_UPLOAD   = 20971520;
 const MAX_LEN      = 10000;
 const MIN_LEN      = 3;
 const CORE_TIMEOUT = 20;
@@ -1028,6 +1045,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'min_identity'   => PANEL_MIN_IDENTITY,
                 'peptide_mode'   => peptide_mode($probe),
                 'track_policy'   => $policy,
+                // The core keeps its own copies of these as a standalone-use
+                // fallback. Passing them makes THIS file the single place that
+                // decides how big a panel may be; without it the two sets of
+                // constants drift and the lower one silently wins.
+                'max_records'    => PANEL_MAX_RECORDS,
+                'max_total'      => PANEL_MAX_TOTAL,
+                'max_wt_len'     => PANEL_MAX_WT_LEN,
                 'alignment_out'  => "$jobdir/alignment.fasta",
             ]);
             $panelResult['skipped'] = $parsed['skipped'];
@@ -1252,6 +1276,25 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
  th{font-size:11.5px;text-transform:uppercase;letter-spacing:.5px;color:var(--pt-muted);font-weight:600}
  tbody tr:hover{background:var(--pt-soft)}
  .mono{font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace}
+
+ /* Construct-panel table virtualisation. At the 10000-record cap the tbody is
+    windowed: only the rows near the viewport exist, held in place by a spacer
+    row above and below whose height stands in for all the rest. The first two
+    rules are load-bearing rather than cosmetic, because the table rules above
+    are GLOBAL: `th,td` would draw a stray border across each spacer, and
+    `tbody tr:hover` would light up a 19000px block as the cursor crossed it. */
+ #ptable tr.vspace td{border:0;padding:0;line-height:0;font-size:0}
+ #ptable tr.vspace{pointer-events:none}
+ /* The header has to stay put once the table owns its own scroll box. With
+    border-collapse the bottom border does not travel with a sticky th, hence
+    the inset shadow standing in for it. */
+ #ptable thead th{position:sticky;top:0;background:#fff;z-index:1;
+   box-shadow:inset 0 -1px 0 var(--pt-line)}
+ /* Every row must be exactly one line high or the spacer arithmetic drifts and
+    every offset below the wrapped row is wrong. The differences cell is free
+    text of unbounded length and is the one that would wrap; the full value stays
+    reachable through the cell's title attribute. */
+ #ptable td.diff{white-space:nowrap;max-width:24ch;overflow:hidden;text-overflow:ellipsis}
 
  /* Verdict chip, used by the construct-panel table and comparison note. Colour
     lives on the border and the text rather than in a fill, because a panel table
@@ -1671,8 +1714,20 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
       </select>
     </div>
   </div>
-  <div id="hmwrap" style="margin-top:14px;border:1px solid var(--pt-line);border-radius:10px 10px 0 0;border-bottom:0;overflow:auto;max-height:520px;background:#fff">
-    <canvas id="heat" style="display:block;cursor:crosshair"></canvas>
+  <!-- The map is windowed: #hmspacer carries the full height of the panel and
+       owns the scrollbar, while #heat holds only the slice near the viewport and
+       is moved into place with a transform. At 10000 constructs the whole map
+       would be an 80 MB ImageData and a 20000px canvas, which exceeds WebKit's
+       total canvas area cap outright and comes back blank on Safari.
+       The canvas is absolutely positioned rather than sticky on purpose: a
+       dropped scroll frame then leaves a correctly placed stale slice, whose
+       unpainted edge is white and reads as "no change", instead of the previous
+       rows drawn at the new position, which would be actively wrong on a map
+       whose entire point is which row is which. -->
+  <div id="hmwrap" style="margin-top:14px;border:1px solid var(--pt-line);border-radius:10px 10px 0 0;border-bottom:0;overflow:auto;max-height:520px;background:#fff;position:relative">
+    <div id="hmspacer" style="position:relative;width:100%">
+      <canvas id="heat" style="display:block;cursor:crosshair;position:absolute;top:0;left:0"></canvas>
+    </div>
   </div>
   <!-- The ruler is a SEPARATE canvas outside the scroll box, so it stays put
        while a tall map scrolls. Both are laid out at the same width and share
@@ -1714,7 +1769,7 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
     </div>
     <div style="flex:1 1 220px;max-width:320px">
       <label for="pfilter">Filter by name or difference</label>
-      <input type="text" id="pfilter" placeholder="A30P, del, ...">
+      <input type="text" id="pfilter" placeholder="A30P, del, ..." autocomplete="off">
     </div>
     <div style="flex:0 0 auto;min-width:220px">
       <label for="psort">Sort</label>
@@ -1727,7 +1782,9 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
       </select>
     </div>
   </div>
-  <div style="overflow-x:auto;margin-top:14px">
+  <!-- max-height is applied from JS, and only for panels big enough to need it,
+       so a twelve-construct panel still flows in the page as it always did. -->
+  <div id="ptscroll" style="overflow:auto;margin-top:14px">
     <table id="ptable">
       <thead><tr>
         <th>#</th><th>Construct</th><th>Length</th><th>Identity</th><th>Coverage</th><th>Differences</th>
@@ -1804,31 +1861,137 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
   var rows = P.variants.filter(function(v){ return v.ok; });
   var order = rows.slice();
   var hmTrack = P.tracks[0].key;
+  var hmwrap = document.getElementById('hmwrap');
+  var hmspacer = document.getElementById('hmspacer');
 
-  function scaleFor(key){
-    var m = 0;
-    rows.forEach(function(v){ if (v.t[key] && v.t[key].m > m) m = v.t[key].m; });
-    return Math.max(0.1, Math.ceil(m * 20) / 20);
+  /* One-time indexes. Each of these replaces a scan that used to run per
+     keystroke, per chart frame or per scroll frame; at 10000 constructs that is
+     the difference between a responsive page and a locked tab. */
+  var BY = {};                       // v.i -> variant, was a linear scan
+  var COLL = new Intl.Collator(undefined, { sensitivity: 'base' });
+  var SCALE = {};                    // track key -> colour scale
+  (function index(){
+    P.variants.forEach(function(v){
+      BY[v.i] = v;
+      // Lowercased once here instead of twice per variant per keystroke.
+      v._lc = v.name.toLowerCase();
+      v._lclab = (v.lab || '').toLowerCase();
+    });
+    // NOTE: the scale is computed over `rows`, every comparable construct, and
+    // deliberately NOT over the filtered `order`. It is a property of the panel,
+    // not of the current view, so the colours mean the same thing before and
+    // after you type in the filter box. Recomputing it from `order` would make
+    // every colour on the map jump around as the filter narrows.
+    P.tracks.forEach(function(t){
+      var m = 0;
+      rows.forEach(function(v){ if (v.t[t.key] && v.t[t.key].m > m) m = v.t[t.key].m; });
+      SCALE[t.key] = Math.max(0.1, Math.ceil(m * 20) / 20);
+    });
+  })();
+
+  /* Windowing state for the map. Was a set of expandos on the canvas element;
+     it now has to outlive a repaint, because a scroll repaints the slice
+     without recomputing the geometry. */
+  var VS = { R:0, rowH:0, gut:0, W:0, plotW:0, viewH:0, max:0,
+             first:0, last:0, bandTop:0, bandRows:0, raf:0, off:null, dirty:true };
+  var OVERSCAN = 40;                 // rows painted beyond the viewport, each side
+  var gapBuf = null, dBuf = null;    // reused across rows; were per-row allocations
+  var nameFit = {};                  // memoised gutter-label truncation
+
+  /* Geometry only. Runs when the LIST changes (filter, sort, track) or the box
+     is resized, never on scroll. Everything here depends on R, the box width and
+     the row height, none of which a scroll can change. */
+  function layoutHeat(){
+    var n = P.n, R = order.length;
+    VS.R = R;
+    VS.max = SCALE[hmTrack];
+
+    if (!R){
+      // An over-narrow filter used to leave the previous ruler and the previous
+      // "... 1000 constructs" caption sitting under an empty map. With a live
+      // filter over ten thousand rows this is reached on most partial queries,
+      // so it has to say something true.
+      hmspacer.style.height = '0px';
+      heat.width = 10; heat.height = 10;
+      heat.style.width = '10px'; heat.style.height = '10px';
+      heat.style.transform = 'translateY(0px)';
+      VS.first = VS.last = VS.bandRows = 0;
+      drawAxis(Math.max(320, hmwrap.clientWidth - 2), 0, n);
+      document.getElementById('hmscale').textContent = 'No constructs match the filter.';
+      return;
+    }
+
+    var rowH = R <= 40 ? 14 : (R <= 120 ? 6 : (R <= 400 ? 3 : 2));
+    // Set the spacer BEFORE measuring the width. The scrollbar only exists once
+    // the content is tall enough to need it, and measuring first reports a box
+    // ~15px wider than the map will actually be, which then leaves the map
+    // horizontally out of step with the fixed ruler below it.
+    hmspacer.style.height = (R * rowH) + 'px';
+
+    var W = Math.max(320, hmwrap.clientWidth - 2);
+    // A name gutter only where a row is tall enough to write in. Past that the
+    // map is a survey rather than a list, and the hover readout and the table
+    // below name the rows instead.
+    var gut = rowH >= 12 ? Math.min(220, Math.round(W * 0.22)) : 0;
+
+    VS.rowH = rowH; VS.W = W; VS.gut = gut; VS.plotW = W - gut;
+    VS.viewH = hmwrap.clientHeight;
+    heat.width = W; heat.style.width = W + 'px';
+    VS.dirty = true;
+
+    drawAxis(W, gut, n);
+    document.getElementById('hmscale').innerHTML =
+      'Scale: &minus;' + VS.max.toFixed(2) + ' to +' + VS.max.toFixed(2) + ' on ' + TR[hmTrack].label
+      + ' · ' + R + ' construct' + (R === 1 ? '' : 's') + ' · ' + n + ' reference positions'
+      + (rowH <= 3 ? ' · rows are ' + rowH + ' px, scroll for the rest' : '');
   }
 
-  function drawHeat(){
-    var key = hmTrack, n = P.n, R = order.length;
-    if (!R){ heat.width = 10; heat.height = 10; return; }
-    var max = scaleFor(key);
+  /* Paints only the rows near the viewport. This is the whole reason a
+     10000-construct panel renders at all: the full map would be an
+     n x R ImageData (80 MB at the cap) inside an R*rowH canvas (20000px), and
+     the product of those two exceeds WebKit's total canvas area limit, so
+     Safari returns a blank canvas rather than an error. */
+  function paintHeatSlice(){
+    var n = P.n, R = VS.R, rowH = VS.rowH;
+    if (!R || !rowH) return;
+    var st = hmwrap.scrollTop;
+
+    // Hysteresis. At rowH 2 the first visible row changes every 2px scrolled, so
+    // repainting whenever it changes means repainting every frame. With an
+    // overscan of 40 rows we can wait until the viewport comes within 8 rows of
+    // the painted band's edge, which is roughly one repaint per 32 rows.
+    var safe = 8 * rowH;
+    if (!VS.dirty && VS.bandRows
+        && st >= VS.bandTop + safe
+        && st + VS.viewH <= VS.bandTop + VS.bandRows * rowH - safe) return;
+
+    var first = Math.max(0, Math.floor(st / rowH) - OVERSCAN);
+    var last  = Math.min(R, Math.ceil((st + VS.viewH) / rowH) + OVERSCAN);
+    var cnt   = last - first;
+    if (cnt <= 0) return;
+
+    var key = hmTrack, max = VS.max, gut = VS.gut, W = VS.W, plotW = VS.plotW;
+
     // Built at one pixel per residue per construct and then scaled up, which is
     // both faster than a fillRect per cell and exact: no cell can be dropped
     // between pixels the way per-cell rounding drops them.
-    var img = hctx.createImageData(n, R);
+    var img = hctx.createImageData(n, cnt);
     var D = img.data;
-    for (var r = 0; r < R; r++){
+    if (!gapBuf || gapBuf.length !== n + 1){ gapBuf = new Uint8Array(n + 1); dBuf = new Float32Array(n); }
+    var gap = gapBuf, d = dBuf;
+
+    for (var r = first; r < last; r++){
+      var rr = r - first;                 // row within the BUFFER
+      gap.fill(0); d.fill(0);
       var v = order[r], t = v.t[key];
-      var gap = new Uint8Array(n + 1);
       v.del.forEach(function(g){ for (var x = g[0]; x <= g[1]; x++) gap[x] = 1; });
-      var d = new Float32Array(n);
       if (t) for (var i = 0; i < t.d.pos.length; i++) d[t.d.pos[i] - 1] = t.d.val[i];
       for (var c = 0; c < n; c++){
-        var o = (r * n + c) * 4, R8 = 255, G8 = 255, B8 = 255;
+        var o = (rr * n + c) * 4, R8 = 255, G8 = 255, B8 = 255;
         if (gap[c + 1]){
+          // The hatch phase is keyed on `r`, the row's index in `order`, NOT on
+          // `rr`. Using the buffer row would re-phase the diagonal at every
+          // repaint and the hatching would visibly crawl as you scroll.
           var hatch = ((c + r) % 4 === 0) ? 198 : 232;      // hatched, not solid:
           R8 = G8 = B8 = hatch;                              // "no residue", not "no change"
         } else if (d[c] !== 0){
@@ -1839,41 +2002,46 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
         D[o] = R8; D[o+1] = G8; D[o+2] = B8; D[o+3] = 255;
       }
     }
-    var off = document.createElement('canvas');
-    off.width = n; off.height = R;
+
+    if (!VS.off) VS.off = document.createElement('canvas');
+    var off = VS.off;
+    if (off.width !== n || off.height !== cnt){ off.width = n; off.height = cnt; }
     off.getContext('2d').putImageData(img, 0, 0);
 
-    var wrap = document.getElementById('hmwrap');
-    var W = Math.max(320, wrap.clientWidth - 2);
-    var rowH = R <= 40 ? 14 : (R <= 120 ? 6 : (R <= 400 ? 3 : 2));
-    // A name gutter only where a row is tall enough to write in. Past that the
-    // map is a survey rather than a list, and the hover readout and the table
-    // below name the rows instead.
-    var gut = rowH >= 12 ? Math.min(220, Math.round(W * 0.22)) : 0;
-    heat.width = W; heat.height = R * rowH;
-    heat.style.width = W + 'px'; heat.style.height = (R * rowH) + 'px';
+    var bandTop = first * rowH, bandH = cnt * rowH;
+    heat.height = bandH;
+    heat.style.height = bandH + 'px';
+    heat.style.transform = 'translateY(' + bandTop + 'px)';
     hctx.imageSmoothingEnabled = false;
-    hctx.clearRect(0, 0, W, heat.height);
-    hctx.drawImage(off, 0, 0, n, R, gut, 0, W - gut, R * rowH);
+    hctx.clearRect(0, 0, W, bandH);
+    hctx.drawImage(off, 0, 0, n, cnt, gut, 0, plotW, bandH);
+
     if (gut){
       hctx.fillStyle = '#5a7184';
       hctx.font = '11.5px Inter, system-ui, sans-serif';
       hctx.textAlign = 'right'; hctx.textBaseline = 'middle';
-      for (var q = 0; q < R; q++){
-        var nm = order[q].name;
-        while (nm.length > 4 && hctx.measureText(nm).width > gut - 14) nm = nm.slice(0, -2) + '\u2026';
-        hctx.fillText(nm, gut - 8, q * rowH + rowH / 2);
+      for (var q = first; q < last; q++){
+        var raw = order[q].name, ck = raw + '@' + gut, nm = nameFit[ck];
+        if (nm === undefined){
+          nm = raw;
+          while (nm.length > 4 && hctx.measureText(nm).width > gut - 14) nm = nm.slice(0, -2) + '\u2026';
+          nameFit[ck] = nm;
+        }
+        hctx.fillText(nm, gut - 8, (q - first) * rowH + rowH / 2);
       }
       hctx.strokeStyle = '#e3ebf2'; hctx.lineWidth = 1;
-      hctx.beginPath(); hctx.moveTo(gut - 0.5, 0); hctx.lineTo(gut - 0.5, R * rowH); hctx.stroke();
+      hctx.beginPath(); hctx.moveTo(gut - 0.5, 0); hctx.lineTo(gut - 0.5, bandH); hctx.stroke();
     }
-    heat._rowH = rowH; heat._max = max; heat._gut = gut; heat._W = W;
-    drawAxis(W, gut, n);
-    document.getElementById('hmscale').innerHTML =
-      'Scale: &minus;' + max.toFixed(2) + ' to +' + max.toFixed(2) + ' on ' + TR[key].label
-      + ' · ' + R + ' construct' + (R === 1 ? '' : 's') + ' · ' + n + ' reference positions'
-      + (rowH <= 3 ? ' · rows are ' + rowH + ' px, scroll for the rest' : '');
+
+    VS.first = first; VS.last = last; VS.bandTop = bandTop; VS.bandRows = cnt;
+    VS.dirty = false;
   }
+
+  function hmOnScroll(){
+    if (VS.raf) return;
+    VS.raf = requestAnimationFrame(function(){ VS.raf = 0; paintHeatSlice(); });
+  }
+  hmwrap.addEventListener('scroll', hmOnScroll, { passive: true });
 
   // Residue ruler under the map. Ticks land on round numbers rather than on
   // even divisions of the width, because a reader matching a band to a mutation
@@ -1907,13 +2075,15 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
   }
 
   function heatHit(ev){
-    if (!heat._rowH || !order.length) return null;
+    if (!VS.rowH || !order.length) return null;
+    // The canvas is absolutely positioned inside the scrolling box, so its
+    // bounding rect already moves with the scroll and its top edge IS row
+    // VS.first. Adding scrollTop here would count the scroll twice.
     var b = heat.getBoundingClientRect();
-    var gut = heat._gut * (b.width / heat._W);
-    if (ev.clientX - b.left < gut) return null;
-    var r = Math.floor((ev.clientY - b.top) / (heat._rowH * (b.height / heat.height)));
-    var c = Math.floor((ev.clientX - b.left - gut) / (b.width - gut) * P.n) + 1;
-    if (r < 0 || r >= order.length || c < 1 || c > P.n) return null;
+    if (ev.clientX - b.left < VS.gut) return null;
+    var r = VS.first + Math.floor((ev.clientY - b.top) / VS.rowH);
+    var c = Math.floor((ev.clientX - b.left - VS.gut) / VS.plotW * P.n) + 1;
+    if (r < VS.first || r >= VS.last || r >= order.length || c < 1 || c > P.n) return null;
     return { v: order[r], pos: c };
   }
   heat.addEventListener('mousemove', function(ev){
@@ -1931,23 +2101,61 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
     if (hit) select(hit.v.i);
   });
   document.getElementById('hmtrack').addEventListener('change', function(){
-    hmTrack = this.value; drawHeat();
+    // Switching track changes the colours and the scale caption but not a single
+    // dimension, so this is a repaint, not a relayout.
+    hmTrack = this.value;
+    VS.max = SCALE[hmTrack];
+    VS.dirty = true;
+    document.getElementById('hmscale').innerHTML =
+      'Scale: &minus;' + VS.max.toFixed(2) + ' to +' + VS.max.toFixed(2) + ' on ' + TR[hmTrack].label
+      + ' · ' + VS.R + ' construct' + (VS.R === 1 ? '' : 's') + ' · ' + P.n + ' reference positions'
+      + (VS.rowH <= 3 ? ' · rows are ' + VS.rowH + ' px, scroll for the rest' : '');
+    paintHeatSlice();
   });
 
   /* ---------------------------------------------------------- comparison */
   var sel = document.getElementById('cmpsel');
-  P.variants.forEach(function(v){
+  var chart = null, current = P.variants.length ? P.variants[0].i : null;
+  var SEL_CAP = 500;
+
+  function selOption(v){
     var o = document.createElement('option');
     o.value = v.i;
     o.textContent = v.name + (v.ok ? '' : ' (not compared)') + ' · ' + v.lab;
-    sel.appendChild(o);
-  });
-  var chart = null, current = P.variants.length ? P.variants[0].i : null;
-
-  function byIndex(i){
-    for (var k = 0; k < P.variants.length; k++) if (P.variants[k].i === i) return P.variants[k];
-    return null;
+    return o;
   }
+
+  /* Follows the filter instead of listing every construct. A native select with
+     ten thousand options is not a control anyone can find a construct in, and
+     the filter box above already governs the map and the table, so making it
+     govern this too is one search instead of two.
+     Built from `list`, not `order`: `order` drops the records that could not be
+     compared, and those are exactly the ones worth selecting to find out why -
+     draw() has a branch that explains it. */
+  function syncSel(){
+    var frag = document.createDocumentFragment(), has = false, k;
+    for (k = 0; k < list.length && k < SEL_CAP; k++){
+      frag.appendChild(selOption(list[k]));
+      if (list[k].i === current) has = true;
+    }
+    // Pin the plotted construct when the filter excludes it, or the assignment
+    // at the end silently fails and the select shows one construct while the
+    // chart plots another.
+    if (!has && current !== null && BY[current]) frag.insertBefore(selOption(BY[current]), frag.firstChild);
+    if (list.length > SEL_CAP){
+      var more = document.createElement('option');
+      more.disabled = true;
+      more.textContent = '\u2026 ' + (list.length - SEL_CAP) + ' more, narrow the filter above';
+      frag.appendChild(more);
+    }
+    sel.replaceChildren(frag);
+    if (current !== null) sel.value = String(current);
+  }
+
+  // O(1). This is called from draw() AND from the diffBands plugin below, which
+  // Chart.js runs on every chart render, so at 10000 constructs the old linear
+  // scan ran ten thousand comparisons per tooltip frame.
+  function byIndex(i){ return BY[i] || null; }
 
   // Bands mark where the two SEQUENCES differ. Deletions are drawn grey and
   // substitutions in the track colour, so the eye can tell "this residue is
@@ -2079,77 +2287,183 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
   }
 
   function select(i){
-    current = i; sel.value = String(i); draw();
-    document.getElementById('cmpsel').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    current = i;
+    sel.value = String(i);
+    draw();
+    // Only pull the page to the chart when the chart is not already in view.
+    // The table has its own scroll box now, so an unconditional scroll would
+    // yank the reader away from row 4000 every time they clicked it.
+    var cr = document.getElementById('cmpchart').getBoundingClientRect();
+    var vh = window.innerHeight || document.documentElement.clientHeight;
+    if (cr.top > vh * 0.85 || cr.bottom < vh * 0.15)
+      document.getElementById('cmpsel').scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
   sel.addEventListener('change', function(){ current = +this.value; draw(); });
   document.getElementById('hmtrack').addEventListener('change', draw);
 
   /* --------------------------------------------------------------- table */
   var tbody = document.querySelector('#ptable tbody');
+  var tscroll = document.getElementById('ptscroll');
   var keys = P.tracks.map(function(t){ return t.key; });
+  var COLS = 6 + keys.length;
+  var list = P.variants.slice();     // filtered + sorted; read by syncSel()
+  var TR_H = 38;                     // measured at init, not guessed
+  var T_OVERSCAN = 22;
+  var tfirst = 0, tlast = 0, traf = 0, tdirty = true;
+  var sortCache = {};
+  var lastQ = null, lastMode = null;
 
-  function render(){
+  function esc(s){
+    return String(s).replace(/[&<>"]/g, function(c){
+      return { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c];
+    });
+  }
+
+  function rowHtml(v){
+    var html = '<tr data-i="' + v.i + '" style="cursor:pointer">'
+       + '<td>' + (v.i + 1) + '</td>'
+       + '<td>' + esc(v.name) + '</td>'
+       + '<td>' + v.n + '</td>'
+       + '<td>' + (v.id === null ? '-' : (Math.round(v.id * 1000) / 10) + '%') + '</td>'
+       + '<td>' + (v.cov === null ? '-' : (Math.round(v.cov * 1000) / 10) + '%') + '</td>'
+       + '<td class="mono diff" style="font-size:12.5px" title="' + esc(v.lab) + '">' + esc(v.lab) + '</td>';
+    if (!v.ok){
+      html += '<td colspan="' + keys.length + '" class="muted">not compared: ' + esc(v.reason) + '</td>';
+    } else {
+      keys.forEach(function(k){
+        var st = v.t[k];
+        if (!st){ html += '<td class="muted">-</td>'; return; }
+        // A track that cannot be read at this length gets no number under its
+        // chip: the raw difference is still in the JSON, but printing it here
+        // would look like a reading from a track that just said it has none.
+        var sub = st.v === 'unavailable' ? ''
+                : (P.peptide && st.pd !== undefined) ? (st.pd ? fmt(st.pd) + ' peptide score' : '')
+                : (st.m ? fmt(st.m) + ' at ' + st.p : '');
+        // Inline, not a block underneath: every row has to be exactly one line
+        // high or the spacer arithmetic below drifts out of step with reality.
+        html += '<td>' + chip(st.v)
+             + (sub ? '<span class="muted" style="margin-left:6px">' + sub + '</span>' : '') + '</td>';
+      });
+    }
+    return html + '</tr>';
+  }
+
+  /* Filter and sort. Sorting is cached per mode over the FULL list and the
+     filter is applied afterwards, which is valid because Array#sort has been
+     stable since ES2019: filtering preserves relative order, so
+     filter(sort(X)) and sort(filter(X)) agree. That turns a keystroke into one
+     linear scan instead of a re-sort of ten thousand records. */
+  function computeList(){
     var q = document.getElementById('pfilter').value.trim().toLowerCase();
     var mode = document.getElementById('psort').value;
-    var list = P.variants.filter(function(v){
-      return !q || v.name.toLowerCase().indexOf(q) >= 0 || v.lab.toLowerCase().indexOf(q) >= 0;
-    });
-    if (mode === 'effect') list.sort(function(a, b){ return (b.rank - a.rank) || (b.md - a.md); });
-    else if (mode === 'delta') list.sort(function(a, b){ return b.md - a.md; });
-    else if (mode === 'name') list.sort(function(a, b){ return a.name.localeCompare(b.name); });
-    else if (mode === 'len') list.sort(function(a, b){ return b.n - a.n; });
+    if (q === lastQ && mode === lastMode) return false;
+    lastQ = q; lastMode = mode;
 
-    var html = '';
-    list.forEach(function(v){
-      html += '<tr data-i="' + v.i + '" style="cursor:pointer">'
-           + '<td>' + (v.i + 1) + '</td>'
-           + '<td>' + esc(v.name) + '</td>'
-           + '<td>' + v.n + '</td>'
-           + '<td>' + (v.id === null ? '-' : (Math.round(v.id * 1000) / 10) + '%') + '</td>'
-           + '<td>' + (v.cov === null ? '-' : (Math.round(v.cov * 1000) / 10) + '%') + '</td>'
-           + '<td class="mono" style="font-size:12.5px">' + esc(v.lab) + '</td>';
-      if (!v.ok){
-        html += '<td colspan="' + keys.length + '" class="muted">not compared: ' + esc(v.reason) + '</td>';
-      } else {
-        keys.forEach(function(k){
-          var s = v.t[k];
-          if (!s){ html += '<td class="muted">-</td>'; return; }
-          // A track that cannot be read at this length gets no number under its
-          // chip: the raw difference is still in the JSON, but printing it here
-          // would look like a reading from a track that just said it has none.
-          var sub = s.v === 'unavailable' ? ''
-                  : (P.peptide && s.pd !== undefined) ? (s.pd ? fmt(s.pd) + ' peptide score' : '')
-                  : (s.m ? fmt(s.m) + ' at ' + s.p : '');
-          html += '<td>' + chip(s.v)
-               + (sub ? '<div class="muted" style="margin-top:3px">' + sub + '</div>' : '') + '</td>';
-        });
-      }
-      html += '</tr>';
-    });
-    tbody.innerHTML = html;
+    var base = sortCache[mode];
+    if (!base){
+      base = P.variants.slice();
+      if (mode === 'effect') base.sort(function(a, b){ return (b.rank - a.rank) || (b.md - a.md); });
+      else if (mode === 'delta') base.sort(function(a, b){ return b.md - a.md; });
+      else if (mode === 'name') base.sort(function(a, b){ return COLL.compare(a.name, b.name); });
+      else if (mode === 'len') base.sort(function(a, b){ return b.n - a.n; });
+      sortCache[mode] = base;
+    }
+    list = q ? base.filter(function(v){
+      return v._lc.indexOf(q) >= 0 || v._lclab.indexOf(q) >= 0;
+    }) : base.slice();
+
     document.getElementById('pcount').textContent =
       list.length + ' of ' + P.variants.length + ' constructs shown';
 
     // The map follows the table, so sorting by effect puts the movers at the top
     // of both and the two views never disagree about what row 1 is.
     order = list.filter(function(v){ return v.ok; });
-    drawHeat();
+    syncSel();
+    return true;
   }
-  function esc(s){
-    return String(s).replace(/[&<>"]/g, function(c){
-      return { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c];
-    });
+
+  /* Windowed tbody: the rows near the viewport, between two spacer rows whose
+     heights stand in for everything above and below. */
+  function paintTableSlice(){
+    var N = list.length;
+    var st = tscroll.scrollTop, vh = tscroll.clientHeight || 560;
+    var first = Math.max(0, Math.floor(st / TR_H) - T_OVERSCAN);
+    var last = Math.min(N, Math.ceil((st + vh) / TR_H) + T_OVERSCAN);
+    if (!tdirty && first === tfirst && last === tlast) return;
+    tfirst = first; tlast = last; tdirty = false;
+
+    var html = '';
+    if (first > 0)
+      html += '<tr class="vspace"><td colspan="' + COLS + '" style="height:' + (first * TR_H) + 'px"></td></tr>';
+    for (var k = first; k < last; k++) html += rowHtml(list[k]);
+    if (last < N)
+      html += '<tr class="vspace"><td colspan="' + COLS + '" style="height:' + ((N - last) * TR_H) + 'px"></td></tr>';
+    tbody.innerHTML = html;
   }
+
+  function tOnScroll(){
+    if (traf) return;
+    traf = requestAnimationFrame(function(){ traf = 0; paintTableSlice(); });
+  }
+  tscroll.addEventListener('scroll', tOnScroll, { passive: true });
+
+  /* Measure one real row rather than trusting a constant, so a font fallback or
+     a browser zoom cannot put the spacer arithmetic out of step. */
+  function measureRowH(){
+    if (!P.variants.length) return;
+    tbody.innerHTML = rowHtml(P.variants[0]);
+    var el = tbody.firstElementChild;
+    if (el){
+      var h = el.getBoundingClientRect().height;
+      if (h > 4) TR_H = Math.round(h);
+    }
+    tbody.innerHTML = '';
+  }
+
+  function renderAll(){
+    var changed = computeList();
+    if (changed){
+      // A new filter or a new sort is a different list; keeping the old offset
+      // would land the reader at an unrelated place in both views.
+      tscroll.scrollTop = 0;
+      hmwrap.scrollTop = 0;
+      tdirty = true;
+    }
+    paintTableSlice();
+    layoutHeat();
+    paintHeatSlice();
+  }
+
+  function debounce(fn, ms){
+    var t = 0;
+    return function(){
+      var a = arguments, self = this;
+      clearTimeout(t);
+      t = setTimeout(function(){ fn.apply(self, a); }, ms);
+    };
+  }
+
   tbody.addEventListener('click', function(ev){
     var tr = ev.target.closest('tr');
     if (tr && tr.dataset.i) select(+tr.dataset.i);
   });
-  document.getElementById('pfilter').addEventListener('input', render);
-  document.getElementById('psort').addEventListener('change', render);
+  // Typing is debounced; a select change is one deliberate act and is not.
+  document.getElementById('pfilter').addEventListener('input', debounce(renderAll, 150));
+  document.getElementById('psort').addEventListener('change', renderAll);
 
-  window.addEventListener('resize', function(){ drawHeat(); });
-  render();
+  window.addEventListener('resize', debounce(function(){
+    measureRowH();
+    tdirty = true;
+    paintTableSlice();
+    layoutHeat();
+    paintHeatSlice();
+  }, 120));
+
+  // Only tall panels get their own scroll box; a short one keeps flowing in the
+  // page exactly as before, and the virtualiser runs as a no-op over it.
+  if (P.variants.length > 60) tscroll.style.maxHeight = '560px';
+  measureRowH();
+  renderAll();
   draw();
 })();
 </script>

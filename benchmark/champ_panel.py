@@ -73,11 +73,27 @@ TRACKS = {
                 "thresh": "beta_threshold", "peptide": None},
 }
 
-MAX_RECORDS = 1000
+# Ceilings for a single panel. These are DEFAULTS: champ.php owns the policy and
+# passes its own values in the request (see run()), the same way it already owns
+# min_region_len, v2_min_len and track_policy. They are kept here so the core
+# still refuses an absurd panel when it is driven directly, from a test or from
+# the command line, rather than through the web layer.
+#
+# Sizing, measured on proteus: scoring is O(total residues) and needle is one
+# batch exec whose cost is the sum over aligned records of len(wt) * len(record),
+# so both scale linearly in MAX_TOTAL for a fixed reference length. 5000000
+# residues is 10000 constructs of a 500-residue protein, about 66 s of scoring
+# plus 34 s of alignment. MAX_WT_LEN deliberately does NOT rise with the record
+# count: alignment cost is the PRODUCT of the two lengths, so raising both would
+# be a quadratic increase rather than a linear one.
+MAX_RECORDS = 10000
 MAX_WT_LEN = 2000
-MAX_TOTAL = 500000
+MAX_TOTAL = 5000000
 NEEDLE = os.environ.get("CHAMP_NEEDLE", "/usr/bin/needle")
-NEEDLE_TIMEOUT = int(os.environ.get("CHAMP_NEEDLE_TIMEOUT", "300"))
+# Must stay BELOW champ.php's PANEL_CORE_TIMEOUT so the outer kill is the one
+# that fires and the user gets the web layer's error rather than a truncated
+# child. champ.php sets 600 s; this stays comfortably under it.
+NEEDLE_TIMEOUT = int(os.environ.get("CHAMP_NEEDLE_TIMEOUT", "480"))
 # Equal-length records are compared position by position with no alignment at
 # all, which is exact for a substitution panel and is the overwhelmingly common
 # case. It stops being exact if a construct happens to carry a balanced
@@ -487,11 +503,20 @@ VERDICT_RANK = {"unavailable": -1, "not_comparable": -1, "unchanged": 0,
 # ------------------------------------------------------------------------ main
 
 def run(req):
+    # Limits come from the request when the web layer supplies them, so there is
+    # ONE place that decides how big a panel may be. The module constants are the
+    # fallback for direct/CLI use. Do not re-hardcode these: champ.php has its own
+    # PANEL_MAX_* constants and the two silently disagreeing is exactly the trap
+    # this indirection removes.
+    max_records = max(2, int(req.get("max_records") or MAX_RECORDS))
+    max_total = max(1, int(req.get("max_total") or MAX_TOTAL))
+    max_wt_len = max(1, int(req.get("max_wt_len") or MAX_WT_LEN))
+
     records = req.get("records")
     if not isinstance(records, list) or len(records) < 2:
         raise ValueError("a construct panel needs at least two records")
-    if len(records) > MAX_RECORDS:
-        raise ValueError("at most %d records" % MAX_RECORDS)
+    if len(records) > max_records:
+        raise ValueError("at most %d records" % max_records)
     window = req.get("window", 5)
     if window not in core.WINDOWS:
         raise ValueError("window must be one of %s" % (core.WINDOWS,))
@@ -511,12 +536,12 @@ def run(req):
             raise ValueError("record '%s' has no sequence" % (r.get("name") or "?"))
         seqs.append(s)
     total = sum(len(s) for s in seqs)
-    if total > MAX_TOTAL:
-        raise ValueError("panel is %d residues; the limit is %d" % (total, MAX_TOTAL))
+    if total > max_total:
+        raise ValueError("panel is %d residues; the limit is %d" % (total, max_total))
     wt = seqs[0]
-    if len(wt) > MAX_WT_LEN:
+    if len(wt) > max_wt_len:
         raise ValueError("the reference sequence is %d residues; the limit for a "
-                         "construct panel is %d" % (len(wt), MAX_WT_LEN))
+                         "construct panel is %d" % (len(wt), max_wt_len))
 
     # --- score everything once, in this process
     results = [core.build_result(s, window if len(s) >= window else

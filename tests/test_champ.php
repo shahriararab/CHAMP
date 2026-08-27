@@ -438,5 +438,62 @@ ok('a deleted residue is an empty cell, not a zero', $truncCol !== false && $row
 $row30 = explode(',', $rows[30]);
 ok('an unchanged residue is a zero', $row30[$truncCol] === '0');
 
+
+/* ------------------------------------------------------------------ limits
+   The record and residue caps live in TWO places: PANEL_MAX_* here in the web
+   layer, and MAX_* in champ_panel.py. The core enforces whatever the request
+   asks for and falls back to its own constants only when driven directly, so
+   the failure this section guards against is the two drifting apart and the
+   LOWER one silently deciding the real limit. That is exactly what happened
+   when the cap was 1000: raising it here alone changed the error message and
+   nothing else. */
+echo "\npanel limits\n";
+
+ok('the record cap is the one the page advertises', PANEL_MAX_RECORDS === 10000);
+ok('the residue cap is sized for full-length constructs at that record count',
+   PANEL_MAX_TOTAL === 5000000,
+   '(500 aa x PANEL_MAX_RECORDS; raising records alone only buys shorter ones)');
+/* Alignment cost is the PRODUCT of the two lengths, so this one deliberately
+   did NOT rise with the record count. */
+ok('the reference cap did not rise with the record count', PANEL_MAX_WT_LEN === 2000);
+
+$overRec = ">wt\nKLVFFAEDVG\n" . str_repeat(">c\nKLVFFAEDVG\n", PANEL_MAX_RECORDS + 1);
+throws('a panel over the record cap is refused, by this layer',
+       fn() => parse_records($overRec), 'limited to');
+
+/* The core must honour the limits the web layer sends rather than its own, or
+   the two constants drift and the smaller one wins without saying so. */
+$tiny = ['records' => [['name' => 'wt', 'seq' => $wt], ['name' => 'c', 'seq' => $a30p],
+                       ['name' => 'c2', 'seq' => $patch]],
+         'window' => 5, 'min_region_len' => min_region_len(5), 'v2_min_len' => V2_MIN_LEN,
+         'epsilon' => PANEL_EPSILON, 'min_identity' => PANEL_MIN_IDENTITY,
+         'peptide_mode' => false,
+         'track_policy' => ['amyloid' => 'calls', 'v2' => 'calls', 'beta' => 'profile_only'],
+         'max_records' => 2];
+$caught = '';
+try { run_panel_core($tiny); } catch (Throwable $e) { $caught = $e->getMessage(); }
+ok('the core enforces the record cap the request sends, not its own',
+   $caught !== '', '(a 3-record panel under max_records=2 must fail)');
+
+$tiny2 = $tiny; unset($tiny2['max_records']); $tiny2['max_total'] = 10;
+$caught2 = '';
+try { run_panel_core($tiny2); } catch (Throwable $e) { $caught2 = $e->getMessage(); }
+ok('the core enforces the residue cap the request sends', $caught2 !== '');
+
+$tiny3 = $tiny; unset($tiny3['max_records']); $tiny3['max_wt_len'] = 10;
+$caught3 = '';
+try { run_panel_core($tiny3); } catch (Throwable $e) { $caught3 = $e->getMessage(); }
+ok('the core enforces the reference cap the request sends', $caught3 !== '');
+
+/* The upload ceiling has to clear what the record cap allows through, or the
+   caps below it are unreachable and a legitimate panel is refused by size. */
+ok('the upload cap clears a full-size panel',
+   MAX_UPLOAD > PANEL_MAX_RECORDS * 520,
+   '(10000 records x ~500 aa plus FASTA headers)');
+
+/* Nested deliberately: needle < core kill < nginx. If the core's kill were the
+   smallest the user would get a truncated child instead of an error. */
+ok('the core timeout leaves room for the aligner beneath it', PANEL_CORE_TIMEOUT > 480);
+
 printf("\n%d passed, %d failed\n", $pass, $fail);
 exit($fail === 0 ? 0 : 1);
