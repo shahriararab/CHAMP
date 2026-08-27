@@ -1253,6 +1253,12 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
  .btn:hover{background:var(--pt-navy)}
  .btn.sec{height:38px;padding:0 16px;font-size:13.5px;color:var(--pt-blue);background:#fff;border:1px solid #cfdae5}
  .btn.sec:hover{border-color:var(--pt-cyan);color:var(--pt-navy);background:#fff}
+ /* A toggle has to look latched, not just hovered, or there is no way to tell
+    from the page which way the table is currently ordered. */
+ .btn.sec[aria-pressed="true"]{background:var(--pt-blue);color:#fff;border-color:var(--pt-blue)}
+ .btn.sec[aria-pressed="true"]:hover{background:var(--pt-navy);color:#fff;border-color:var(--pt-navy)}
+ .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;
+   clip:rect(0 0 0 0);white-space:nowrap;border:0}
  .err{background:#fdecec;border:1px solid #f4c4c4;color:#a12020;padding:12px 16px;border-radius:8px;font-size:14px;margin-top:18px}
  .muted{color:var(--pt-muted);font-size:13px}
 
@@ -1773,13 +1779,25 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
     </div>
     <div style="flex:0 0 auto;min-width:220px">
       <label for="psort">Sort</label>
-      <select id="psort">
-        <option value="file">File order</option>
-        <option value="effect">Largest effect first</option>
-        <option value="delta">Largest score change first</option>
-        <option value="name">Name</option>
-        <option value="len">Length</option>
-      </select>
+      <div class="row" style="gap:6px;flex-wrap:nowrap;align-items:stretch">
+        <select id="psort" style="flex:1 1 auto;min-width:0">
+          <option value="file">File order</option>
+          <option value="effect">Largest effect first</option>
+          <option value="delta">Largest score change first</option>
+          <option value="name">Name</option>
+          <option value="len">Length</option>
+        </select>
+        <!-- One toggle rather than a second entry per mode in the menu. Each
+             option above already names its own direction ("Largest ... first"),
+             so a global Ascending/Descending control would contradict half of
+             them; reversing whatever the chosen mode does leaves every default
+             exactly as it was and still reaches the other end of all five. -->
+        <button type="button" class="btn sec" id="prev" aria-pressed="false"
+                title="Reverse the sort order" style="flex:0 0 auto;padding:0 12px">
+          <span aria-hidden="true" id="prevglyph">&darr;</span>
+          <span class="sr-only">Reverse sort order</span>
+        </button>
+      </div>
     </div>
   </div>
   <!-- max-height is applied from JS, and only for panels big enough to need it,
@@ -2311,7 +2329,8 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
   var T_OVERSCAN = 22;
   var tfirst = 0, tlast = 0, traf = 0, tdirty = true;
   var sortCache = {};
-  var lastQ = null, lastMode = null;
+  var rev = false;
+  var lastQ = null, lastMode = null, lastRev = null;
 
   function esc(s){
     return String(s).replace(/[&<>"]/g, function(c){
@@ -2353,20 +2372,37 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
      stable since ES2019: filtering preserves relative order, so
      filter(sort(X)) and sort(filter(X)) agree. That turns a keystroke into one
      linear scan instead of a re-sort of ten thousand records. */
+  /* The comparator for each mode, in its natural direction. Kept as one lookup
+     so reversing is negation of the same function rather than a second, subtly
+     different comparator per mode. */
+  var CMP = {
+    effect: function(a, b){ return (b.rank - a.rank) || (b.md - a.md); },
+    delta:  function(a, b){ return b.md - a.md; },
+    name:   function(a, b){ return COLL.compare(a.name, b.name); },
+    len:    function(a, b){ return b.n - a.n; }
+  };
+
   function computeList(){
     var q = document.getElementById('pfilter').value.trim().toLowerCase();
     var mode = document.getElementById('psort').value;
-    if (q === lastQ && mode === lastMode) return false;
-    lastQ = q; lastMode = mode;
+    if (q === lastQ && mode === lastMode && rev === lastRev) return false;
+    lastQ = q; lastMode = mode; lastRev = rev;
 
-    var base = sortCache[mode];
+    // Cached per mode AND direction. Reversing the cached array instead would
+    // also reverse tied records against each other, so a run of equal-length
+    // constructs would shuffle for no reason the reader can see; negating the
+    // comparator leaves ties in file order in both directions, because the sort
+    // is stable and a negated 0 is still 0.
+    var ck = mode + (rev ? '|r' : '');
+    var base = sortCache[ck];
     if (!base){
       base = P.variants.slice();
-      if (mode === 'effect') base.sort(function(a, b){ return (b.rank - a.rank) || (b.md - a.md); });
-      else if (mode === 'delta') base.sort(function(a, b){ return b.md - a.md; });
-      else if (mode === 'name') base.sort(function(a, b){ return COLL.compare(a.name, b.name); });
-      else if (mode === 'len') base.sort(function(a, b){ return b.n - a.n; });
-      sortCache[mode] = base;
+      var cmp = CMP[mode];
+      // 'file' has no comparator: it IS the input order, and reversed it is the
+      // input order backwards, which a stable sort cannot express as a compare.
+      if (!cmp){ if (rev) base.reverse(); }
+      else base.sort(rev ? function(a, b){ return -cmp(a, b); } : cmp);
+      sortCache[ck] = base;
     }
     list = q ? base.filter(function(v){
       return v._lc.indexOf(q) >= 0 || v._lclab.indexOf(q) >= 0;
@@ -2450,6 +2486,15 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
   // Typing is debounced; a select change is one deliberate act and is not.
   document.getElementById('pfilter').addEventListener('input', debounce(renderAll, 150));
   document.getElementById('psort').addEventListener('change', renderAll);
+  document.getElementById('prev').addEventListener('click', function(){
+    rev = !rev;
+    this.setAttribute('aria-pressed', rev ? 'true' : 'false');
+    // The arrow reports the direction, so the current order is readable from the
+    // control itself rather than only from the rows.
+    document.getElementById('prevglyph').innerHTML = rev ? '&uarr;' : '&darr;';
+    this.title = rev ? 'Sort order reversed, click to restore' : 'Reverse the sort order';
+    renderAll();
+  });
 
   window.addEventListener('resize', debounce(function(){
     measureRowH();
