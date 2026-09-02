@@ -35,7 +35,13 @@ const MIN_LEN    = 3;
 const CORE_TIMEOUT = 20;       // seconds; the real compute is milliseconds
 
 const WINDOWS   = [3, 5, 7];
-const THRESHOLD = 0.16;
+/* 0.035 on the corrected chameleon scale (see chamfinder.py's scale note).
+   NOT comparable to the 0.16 that shipped with the previous scale: that scale
+   had a much larger positive range, and 0.16 on this one flags 7.6% of window
+   means where 0.16 on the old one flagged 33.6%. 0.035 reproduces the old
+   operating point (33.6% on the same 172,131 AmyPro+CPAD-APR windows) and is
+   the MCC-optimal point on ChSeq chameleon detection. */
+const THRESHOLD = 0.035;
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -702,7 +708,10 @@ function render_ribbon(array $d): string {
             step past the end of the sequence. Every window is now full length or is not scored at all.</li>
         <li>The threshold was inconsistent between window sizes: the 3-residue window accepted any mean
             above <code>0</code> while the 5- and 7-residue windows required <code>0.16</code>. All three
-            now use <code>0.16</code>, so the 3-residue window is more selective than it used to be.</li>
+            now use <code>0.035</code>, so the 3-residue window is more selective than it used to be. The
+            cut-off is not comparable to the old <code>0.16</code>: the propensity scale itself was
+            corrected, and <code>0.035</code> is the value that reproduces the previous operating
+            point on it.</li>
         <li>The reported propensity is now the residue's own window mean. The original printed the value
             at the index of the already-spread mask, so residues pulled in by the spreading step were
             reported with a propensity of <code>0</code> &mdash; neither their window mean nor the reason
