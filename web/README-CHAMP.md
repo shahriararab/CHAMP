@@ -88,15 +88,28 @@ GroupKFold by protein.
 | aggregation (prion-aware) | **0.7709** | 0.172 | 0.391 | 0.111 | ≥ 15 residues |
 | chameleon | **0.1641** | 0.526 | 0.616 | 0.851 | **< 15 residues only** |
 
-The chameleon track has no protein-level threshold on purpose. At residue level in
-full-length proteins that scale separates annotated aggregation-prone residues at
-AUC 0.504 (AmyPro) and 0.513 (CPAD-APR) — chance — and forcing an MCC optimum on
-residue data sends every fold to 0.3505 with recall 0.004, which is a calibration
-failure rather than a calibration result. Carrying the peptide-calibrated cut-off
-onto that task would be exactly the domain error the rest of this tool is built to
-avoid, so above the boundary CHAMP draws the chameleon curve, ships it in the CSV and
-JSON, and **makes no calls from it**: no threshold line, no segments, no short
-runs. The UI says *Profile only*.
+The chameleon track has no protein-level threshold on purpose — but not for the
+reason this file used to give. The old text quoted a pooled residue AUC of ~0.50
+and called the scale uninformative on proteins. **Pooling is the wrong unit.** The
+tool is used one sequence at a time, and scored per protein the same scale on the
+same data gives a median AUC of **0.68** across AmyPro (α-synuclein 0.85, tau 0.83,
+PrP 0.80). The absolute level is not comparable between proteins, which is all the
+pooled number was measuring.
+
+What the scale cannot carry is a *decision*. Under GroupKFold by protein, a global
+cut-off, a per-protein z-score and a per-protein percentile rank all reach held-out
+MCC ≤ 0.08: an AUC near 0.68 at this class imbalance (~20% of residues annotated)
+does not survive being turned into a hard call.
+
+So above the boundary CHAMP withholds calls and reports **ranking**, which is the
+part that holds up: the highest peak of the profile lands inside an annotated
+amyloid region at **2.3× chance** once functional prions are set aside — and those
+invert, at 0.6×, the sign reversal this tool exists to document. The UI says
+*Ranked, not called* and lists the protein's own highest peaks, best first, with no
+threshold line and no segment calls. `champ_track_applicability.ranked_peaks`
+carries the same list in the JSON download.
+
+Reproduce with `benchmark/cham_track_audit.py`.
 
 Implemented as `track_profile_only()` in `web/champ.php`, deliberately distinct
 from `track_unavailable()` — an unavailable track is dropped from the chart, a

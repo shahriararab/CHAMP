@@ -156,30 +156,72 @@ define('V2_MIN_LEN', max(1, (int)(getenv('CHAMP_V2_MIN_LEN') ?: 15)));
    say and is dropped from the chart entirely; here the curve is still drawn and
    still downloadable, and only the segment calls are withheld.
 
-   The chameleon track is the case. Its threshold is calibrated on WaltzDB
-   peptides (held-out MCC 0.526). At residue level in full-length proteins the
-   same scale scores AUC 0.504 on AmyPro and 0.513 on CPAD-APR -- chance -- so
-   there is no threshold to calibrate: forcing an MCC optimum on residue data
-   sends every fold to 0.3505 with recall 0.004, which is a calibration failure rather than a
-   calibration result. Rather than transport a peptide-calibrated decision
-   boundary onto a task where the scale has no discriminative power, CHAMP
-   reports the chameleon profile above the peptide boundary as a descriptive sequence
-   property and makes no calls from it. */
+   The chameleon track is the case, though NOT because the scale is uninformative
+   on proteins -- that was the old reading of a pooled number and it was wrong.
+   Pooled across proteins the residue AUC is 0.49, but pooling is the wrong unit:
+   the tool is used one sequence at a time, and scored PER PROTEIN the same scale
+   on the same data gives a median AUC of 0.68 (alpha-synuclein 0.85, tau 0.83,
+   PrP 0.80). The absolute level is simply not comparable between proteins.
+
+   What the scale cannot carry is a DECISION. Under GroupKFold by protein a global
+   cut-off, a per-protein z-score and a per-protein percentile rank all reach
+   held-out MCC <= 0.08: an AUC near 0.68 at this class imbalance (about 20% of
+   residues annotated) does not survive being turned into a hard call.
+
+   So above the peptide boundary CHAMP withholds calls and reports RANKING, which
+   is the part that holds up -- the highest peak of the profile falls inside an
+   annotated amyloid region at 2.3x chance once functional prions are set aside
+   (they invert, 0.6x, the sign reversal this tool exists to document).
+   See benchmark/cham_track_audit.py. */
 function track_profile_only(string $key, array $d): ?array {
     if ($key === 'cham' && (int)($d['n'] ?? 0) >= V2_MIN_LEN) {
         return [
-            'head'    => 'Profile only',
+            'head'    => 'Ranked, not called',
             'why'     => 'no calibrated threshold above ' . (V2_MIN_LEN - 1) . ' residues',
-            'explain' => 'The chameleon threshold is calibrated on peptides. On full-length '
-                       . 'proteins this scale separates annotated aggregation-prone '
-                       . 'residues at close to chance (AUC 0.50-0.51), so no threshold '
-                       . 'can be calibrated for it here and none is applied. The curve '
-                       . 'is still shown and the raw values are in the CSV and JSON '
-                       . 'downloads - read it as a descriptive propensity along the '
-                       . 'sequence, not as a set of predictions.',
+            'explain' => 'The chameleon threshold is calibrated on peptides and is not '
+                       . 'carried onto proteins. Within a single protein this scale does rank '
+                       . 'amyloid-annotated residues above the rest - median AUC 0.68 across '
+                       . 'AmyPro, 0.85 on alpha-synuclein - but its absolute level is not '
+                       . 'comparable between proteins and no cut-off survives cross-validation '
+                       . '(held-out MCC 0.08 or less). So the ranking is reported and the '
+                       . 'decision is not: the peaks below are this protein\'s own highest, in '
+                       . 'order, and are leads rather than predictions. The highest peak lands '
+                       . 'inside an annotated amyloid region about 2.3 times as often as chance; '
+                       . 'for Q/N-rich functional prion domains the ranking inverts.',
         ];
     }
     return null;
+}
+
+/* The N highest, non-overlapping peaks of a profile, best first.
+   For a track that is ranked rather than thresholded: repeatedly take the maximum
+   and claim one smoothing window around it, so the same peak cannot be reported
+   twice under a different centre. Returns [start, end, score], 1-based inclusive. */
+function top_peaks(array $profile, int $window, int $n = 5): array {
+    $span = max($window, MIN_REGION_LEN);
+    $half = intdiv($span, 2);
+    $vals = array_map('floatval', $profile);
+    $len  = count($vals);
+    /* Masking only the claimed range is not enough: the next centre can sit just
+       outside it and still drag its own window back across the boundary. So a
+       candidate is admissible only if its WHOLE window is unclaimed. */
+    $claimed = array_fill(0, $len, false);
+    $out = [];
+    for ($k = 0; $k < $n; $k++) {
+        $bi = null; $bv = -INF;
+        for ($i = 0; $i < $len; $i++) {
+            if ($vals[$i] <= $bv) continue;
+            $a = max(0, $i - $half); $b = min($len - 1, $i + $half);
+            $free = true;
+            for ($j = $a; $j <= $b; $j++) { if ($claimed[$j]) { $free = false; break; } }
+            if ($free) { $bv = $vals[$i]; $bi = $i; }
+        }
+        if ($bi === null) break;
+        $a = max(0, $bi - $half); $b = min($len - 1, $bi + $half);
+        $out[] = [$a + 1, $b + 1, round($bv, 3)];
+        for ($j = $a; $j <= $b; $j++) $claimed[$j] = true;
+    }
+    return $out;
 }
 
 /* Why a track cannot be read for this sequence, or null if it can.
@@ -915,8 +957,13 @@ if (isset($_GET['dl'], $_GET['job'])) {
                 $applic[$k] = ['applicable' => false, 'status' => $u['head'],
                                'reason' => $u['why']];
             } elseif ($po !== null) {
+                // Ranked, not called: ship the ranking, since that is the only
+                // reading of this track the evidence supports at this length.
                 $applic[$k] = ['applicable' => true, 'thresholded' => false,
-                               'status' => $po['head'], 'reason' => $po['why']];
+                               'status' => $po['head'], 'reason' => $po['why'],
+                               'ranked_peaks' => top_peaks($d[$t['score']] ?? [], (int)$d['window'], 5),
+                               'ranked_peaks_rule' => 'highest points of THIS protein\'s own profile, '
+                                   . 'one smoothing window each, best first; leads, not segment calls'];
             } else {
                 $applic[$k] = ['applicable' => true, 'thresholded' => true];
             }
@@ -2673,8 +2720,23 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
     $head = '<thead><tr><th>#</th><th>Start</th><th>End</th><th>Length</th><th>Peak score</th><th>Sequence</th></tr></thead>';
   ?>
 
-  <?php if ($prof): ?>
+  <?php if ($prof):
+    $peaks = top_peaks($data[$t['score']] ?? [], (int)$data['window'], 5); ?>
     <p class="muted" style="margin:6px 0 0"><?= $h($prof['explain']) ?></p>
+    <?php if ($peaks): ?>
+      <table style="margin-top:10px"><thead><tr><th>Rank</th><th>Start</th><th>End</th>
+        <th>Length</th><th>Peak score</th><th>Sequence</th></tr></thead><tbody>
+      <?php foreach ($peaks as $i => $pk):
+              $a = (int)$pk[0]; $b = (int)$pk[1]; ?>
+        <tr><td><?= $i + 1 ?></td><td><?= $a ?></td><td><?= $b ?></td><td><?= $b - $a + 1 ?></td>
+            <td><?= number_format((float)$pk[2], 3) ?></td>
+            <td style="font-family:ui-monospace,Menlo,monospace"><?= $h(substr($seq, $a - 1, $b - $a + 1)) ?></td></tr>
+      <?php endforeach; ?>
+      </tbody></table>
+      <p class="muted" style="margin:8px 0 0">Ranked by this protein's own profile, highest first, one
+        smoothing window each. Positions are 1-based and inclusive. These are not segment calls: no
+        threshold is applied on this track at this length, and a lower-ranked peak is not thereby negative.</p>
+    <?php endif; ?>
   <?php elseif ($why): ?>
     <p class="muted" style="margin:6px 0 0"><?= $h($why['explain']) ?></p>
   <?php elseif ($peptideMode):

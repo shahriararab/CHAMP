@@ -134,6 +134,30 @@ ok('chameleon track: the raw split is still reported above the peptide boundary'
    json_encode($f2['cham']['kept']) === '[[8,15]]'
    && json_encode($f2['cham']['dropped']) === '[[1,3]]',
    json_encode($f2['cham']));
+/* Above the peptide boundary the chameleon track reports RANKING instead of calls
+   (benchmark/cham_track_audit.py: per-protein AUC 0.68 but no cut-off survives
+   cross-validation at MCC > 0.08). These check the ranking is well formed -- best
+   first, non-overlapping, inside the sequence -- not that any peak is correct. */
+$pk = top_peaks($d2['cham_profile'], (int)$d2['window'], 5);
+ok('ranked peaks are returned where the track is not thresholded', count($pk) > 0, json_encode($pk));
+ok('ranked peaks are ordered best first',
+   $pk === array_values(array_reverse(array_reverse($pk))) &&
+   (function ($p) { for ($i = 1; $i < count($p); $i++) if ($p[$i][2] > $p[$i-1][2]) return false; return true; })($pk),
+   json_encode($pk));
+ok('ranked peaks do not overlap and stay inside the sequence',
+   (function ($p, $n) {
+       $seen = [];
+       foreach ($p as $r) {
+           if ($r[0] < 1 || $r[1] > $n || $r[0] > $r[1]) return false;
+           for ($i = $r[0]; $i <= $r[1]; $i++) { if (isset($seen[$i])) return false; $seen[$i] = 1; }
+       }
+       return true;
+   })($pk, (int)$d2['n']), json_encode($pk));
+ok('the top ranked peak is the profile maximum',
+   abs((float)$pk[0][2] - max(array_map('floatval', $d2['cham_profile']))) < 1e-9);
+ok('a short profile still yields at most one peak per window',
+   count(top_peaks(array_fill(0, 7, 0.5), 5, 5)) <= 4);
+
 ok('chameleon is profile-only above the peptide boundary',
    track_profile_only('cham', $d2) !== null && track_unavailable('cham', $d2) === null);
 ok('chameleon is thresholded below the peptide boundary',
