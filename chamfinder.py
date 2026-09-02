@@ -25,7 +25,9 @@ the web page):
      full-length or not scored at all.
   2. The legacy thresholds were inconsistent between window sizes: window 3
      flagged any mean > 0 while windows 5 and 7 used > 0.16. The threshold is
-     now a single explicit parameter (0.16 by default for all window sizes).
+     now a single explicit parameter (0.035 by default for all window sizes;
+     it was 0.16 while the pre-2026-08-24 scale shipped -- see the scale note
+     below, and do not compare the two numbers directly).
   3. The reported propensity is the residue's own window mean. The legacy code
      printed the rectified value at the index of the *dilated* mask, so
      residues pulled in by the dilation step were reported with a propensity of
@@ -48,14 +50,34 @@ the web page):
 import json
 import sys
 
-# Extended-structure (beta) propensity scale, derived by the ChamFinder authors
-# from a set of ~37,000 protein structures. Kept byte-identical to the legacy
-# dict_STR_2_PRO -- this is the published model and is NOT modified here.
+# Chameleon propensity scale. Regenerated 2026-08-24 by
+# benchmark/build_chameleon_scale.py -- do not edit these numbers by hand; run
+# that script and paste what it emits.
+#
+# Derived from PISCES cullpdb_pc25_res1.8 (25% sequence identity, <= 1.8 A,
+# X-ray only): 6,960 chains, 1,659,688 residues, mkdssp 4.x, DSSP states reduced
+# H,G,I -> helix / E,B -> extended / T,S,blank,P -> coil. Chou-Fasman
+# propensities are combined per residue by
+#
+#     P(R) = (m - 1) + (P_beta - 1) - |m - P_beta| / (m + P_beta),  m = max(P_a, P_c)
+#
+# the last term being a normalised distance penalty, so a residue scores high
+# only when its two propensities are both above 1 AND close together.
+#
+# This REPLACES the scale that shipped until 2026-08-24. That scale came from an
+# implementation which dropped the absolute value above, turning the penalty into
+# a beta-dominance bonus; it correlated with beta propensity alone at r = 0.987
+# and ranked valine first even though valine's helix and coil propensities are
+# both below 1. The two scales correlate at r = 0.923. Because the new scale has
+# a much smaller positive range (max 0.45 vs 1.10) and a lower mean, THRESHOLDS
+# DO NOT CARRY OVER: the default moved from 0.16 to 0.035, which is both the
+# MCC-optimal point on ChSeq chameleon detection (0.034) and the value that
+# reproduces the old operating point (0.031).
 PROPENSITY = {
-    'A': -0.15, 'R': -0.08, 'N': -0.31, 'D': -0.51, 'C':  0.55,
-    'Q': -0.19, 'E': -0.28, 'G': -0.11, 'H':  0.01, 'I':  0.93,
-    'L':  0.33, 'K': -0.24, 'M':  0.12, 'F':  0.59, 'P': -0.40,
-    'S': -0.03, 'T':  0.40, 'W':  0.52, 'Y':  0.58, 'V':  1.10,
+    'A': -0.15, 'R': -0.03, 'N': -0.31, 'D': -0.48, 'C':  0.11,
+    'Q': -0.20, 'E': -0.25, 'G': -0.08, 'H':  0.06, 'I':  0.45,
+    'L':  0.34, 'K': -0.22, 'M':  0.15, 'F':  0.23, 'P': -0.38,
+    'S': -0.06, 'T':  0.26, 'W':  0.27, 'Y':  0.21, 'V':  0.34,
 }
 
 WINDOWS = (3, 5, 7)
@@ -155,7 +177,7 @@ def main():
         if len(sequence) < window:
             raise ValueError('sequence is shorter than the %d-residue window' % window)
 
-        threshold = request.get('threshold', 0.16)
+        threshold = request.get('threshold', 0.035)
         if not isinstance(threshold, (int, float)) or isinstance(threshold, bool):
             raise ValueError('threshold must be a number')
         threshold = float(threshold)

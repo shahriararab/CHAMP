@@ -77,10 +77,11 @@ echo "\nrun_core — spawned with an argument array, JSON on stdin\n";
 $d = run_core(['sequence' => 'KLVFFA', 'window' => 5]);
 ok('returns all three tracks',
    isset($d['amyloid_core_score'], $d['amyloid_regions'], $d['v2_score'],
-         $d['v2_regions'], $d['beta_profile'], $d['beta_regions']));
+         $d['v2_regions'], $d['cham_profile'], $d['cham_regions']));
 ok('per-residue arrays match sequence length',
-   count($d['amyloid_core_score']) === 6 && count($d['v2_score']) === 6 && count($d['beta_profile']) === 6);
-// AMY_THRESHOLD moved 0.394 -> 0.3845 in the 2026-08-20 unified recalibration,
+   count($d['amyloid_core_score']) === 6 && count($d['v2_score']) === 6 && count($d['cham_profile']) === 6);
+// AMY_THRESHOLD moved 0.3845 -> 0.4921 in the 2026-09-02 refit under the
+// corrected chameleon scale,
 // so L2 now crosses as well and the raw region is [[2,5]] rather than [[3,5]].
 ok('KLVFFA amyloid core spans the LVFF core [[2,5]]',
    json_encode($d['amyloid_regions']) === '[[2,5]]', json_encode($d['amyloid_regions']));
@@ -113,26 +114,30 @@ ok('run one short of the minimum is dropped', json_encode($sp['dropped']) === '[
 // isolated single-residue crossings this filter exists to remove.
 $d = run_core(['sequence' => 'CLITWITRSKYVRWWVSYHV', 'window' => 5]);
 ok('core still emits the raw unfiltered regions',
-   json_encode($d['amyloid_regions']) === '[[1,5],[14,14],[18,18]]', json_encode($d['amyloid_regions']));
+   json_encode($d['amyloid_regions']) === '[[1,5],[14,14]]', json_encode($d['amyloid_regions']));
 $f = filtered_tracks($d);
 ok('web layer keeps only the multi-residue segment',
    json_encode($f['amyloid']['kept']) === '[[1,5]]', json_encode($f['amyloid']['kept']));
-ok('the two artefacts are retained as short runs, not deleted',
-   count($f['amyloid']['dropped']) === 2);
+ok('the artefact is retained as a short run, not deleted',
+   count($f['amyloid']['dropped']) === 1);
 
 $d2 = run_core(['sequence' => 'ITWCRMRFITWHLTVSYDEA', 'window' => 5]);
 $f2 = filtered_tracks($d2);
-// BETA_THRESHOLD moved 0.31 -> 0.4349 (peptide calibration), so this 20-mer's
-// beta runs are all short now. It is 20 residues, i.e. above the peptide
-// boundary, so the beta track is PROFILE-ONLY here and the web layer makes no
-// calls from it at all -- filtered_tracks() still reports the raw split.
-ok('beta track: at the higher threshold every run is short',
-   $f2['beta']['kept'] === [] && count($f2['beta']['dropped']) === 4,
-   json_encode($f2['beta']));
-ok('beta is profile-only above the peptide boundary',
-   track_profile_only('beta', $d2) !== null && track_unavailable('beta', $d2) === null);
-ok('beta is thresholded below the peptide boundary',
-   track_profile_only('beta', run_core(['sequence' => 'KLVFFA', 'window' => 5])) === null);
+// CHAM_THRESHOLD moved 0.4349 -> 0.1641 in the 2026-09-02 refit: the corrected
+// chameleon scale has a much smaller positive range, so the cut-off had to come
+// down with it and this 20-mer now yields one genuine multi-residue run plus one
+// short artefact. It is 20 residues, i.e. above the peptide boundary, so the
+// chameleon track is PROFILE-ONLY here and the web layer makes no calls from it
+// at all -- filtered_tracks() still reports the raw split, which is what this
+// checks.
+ok('chameleon track: the raw split is still reported above the peptide boundary',
+   json_encode($f2['cham']['kept']) === '[[8,15]]'
+   && json_encode($f2['cham']['dropped']) === '[[1,3]]',
+   json_encode($f2['cham']));
+ok('chameleon is profile-only above the peptide boundary',
+   track_profile_only('cham', $d2) !== null && track_unavailable('cham', $d2) === null);
+ok('chameleon is thresholded below the peptide boundary',
+   track_profile_only('cham', run_core(['sequence' => 'KLVFFA', 'window' => 5])) === null);
 ok('the other tracks are never profile-only',
    track_profile_only('amyloid', $d2) === null && track_profile_only('v2', $d2) === null);
 
@@ -150,7 +155,7 @@ $lines = array_values(array_filter(explode("\n", $csv)));
 // line 0 is the '#' filter note, line 1 the header, then one row per residue
 ok('note + header + one row per residue', count($lines) === 8, 'got ' . count($lines));
 ok('header names every track', str_contains($lines[1], 'amyloid_score')
-   && str_contains($lines[1], 'v2_score') && str_contains($lines[1], 'beta_score'));
+   && str_contains($lines[1], 'v2_score') && str_contains($lines[1], 'cham_score'));
 ok('CSV separates segment from short_run',
    str_contains($lines[1], 'amyloid_segment') && str_contains($lines[1], 'amyloid_short_run'));
 ok('CSV carries a note about the filter', str_starts_with($lines[0], '#'));
@@ -204,7 +209,7 @@ echo "\ntrack_unavailable — the prion-aware track is domain-gated by length\n"
 // The v2 combiner is fitted on full-length proteins and its dominant channel
 // (Q/N) is anti-signal at peptide length, so below V2_MIN_LEN the track must be
 // withheld rather than returned. See LEVEL5_FIXED_MODEL.md: fixed v2 scores
-// AUC 0.538 on WaltzDB against 0.829 for the raw beta channel.
+// AUC 0.513 on WaltzDB against 0.808 for the raw chameleon channel.
 $pep  = run_core(['sequence' => 'KLVFFA', 'window' => 5]);                    // 6 aa
 $prot = run_core(['sequence' => str_repeat('QQNGNQGQGG', 4), 'window' => 5]); // 40 aa
 foreach ([$pep, $prot] as &$r) $r['evolutionary_available'] = false;
@@ -218,13 +223,13 @@ ok('peptide: gate is "not applicable", distinct from the evolutionary "not avail
    track_unavailable('v2', $pep)['head'] === 'Not applicable' &&
    track_unavailable('evolutionary', $pep)['head'] === 'Not available');
 ok('peptide: the OTHER tracks stay readable',
-   track_unavailable('amyloid', $pep) === null && track_unavailable('beta', $pep) === null);
+   track_unavailable('amyloid', $pep) === null && track_unavailable('cham', $pep) === null);
 ok('full-length protein: v2 track is readable', track_unavailable('v2', $prot) === null);
 ok('the three shipped thresholds are the 2026-08-20 recalibrated values',
-   abs((float)$d['amyloid_threshold'] - 0.3845) < 1e-9
-   && abs((float)$d['v2_threshold'] - 0.7745) < 1e-9
-   && abs((float)$d['beta_threshold'] - 0.4349) < 1e-9,
-   $d['amyloid_threshold'] . '/' . $d['v2_threshold'] . '/' . $d['beta_threshold']);
+   abs((float)$d['amyloid_threshold'] - 0.4921) < 1e-9
+   && abs((float)$d['v2_threshold'] - 0.7709) < 1e-9
+   && abs((float)$d['cham_threshold'] - 0.1641) < 1e-9,
+   $d['amyloid_threshold'] . '/' . $d['v2_threshold'] . '/' . $d['cham_threshold']);
 ok('boundary: exactly V2_MIN_LEN residues is applicable',
    track_unavailable('v2', ['n' => V2_MIN_LEN]) === null &&
    track_unavailable('v2', ['n' => V2_MIN_LEN - 1]) !== null);
@@ -270,7 +275,7 @@ ok('KLVFFA reads as amyloidogenic at the peptide level',
 ok('peptide score equals the core\'s own peptide_*_score',
    abs($ps - (float)$hex['peptide_amyloid_score']) < 1e-9);
 ok('a track with no peptide_*_score falls back to the profile maximum',
-   abs(peptide_score('beta', $hex) - max($hex['beta_profile'])) < 1e-9);
+   abs(peptide_score('cham', $hex) - max($hex['cham_profile'])) < 1e-9);
 ok('peptide mode hides nothing: raw regions survive',
    $hex['amyloid_regions'] === [[2, 5]], '(LVFF core still in the core output)');
 
@@ -324,7 +329,7 @@ $req = [
     ],
     'window' => 5, 'min_region_len' => min_region_len(5), 'v2_min_len' => V2_MIN_LEN,
     'epsilon' => PANEL_EPSILON, 'min_identity' => PANEL_MIN_IDENTITY, 'peptide_mode' => false,
-    'track_policy' => ['amyloid' => 'calls', 'v2' => 'calls', 'beta' => 'profile_only'],
+    'track_policy' => ['amyloid' => 'calls', 'v2' => 'calls', 'cham' => 'profile_only'],
 ];
 $pan = run_panel_core($req);
 $by = [];
@@ -400,7 +405,7 @@ $req3 = [
                   ['name' => 'KLPFFA', 'seq' => 'KLPFFA']],
     'window' => 5, 'min_region_len' => min_region_len(5), 'v2_min_len' => V2_MIN_LEN,
     'epsilon' => PANEL_EPSILON, 'min_identity' => PANEL_MIN_IDENTITY, 'peptide_mode' => true,
-    'track_policy' => ['amyloid' => 'calls', 'v2' => 'unavailable', 'beta' => 'calls'],
+    'track_policy' => ['amyloid' => 'calls', 'v2' => 'unavailable', 'cham' => 'calls'],
 ];
 $pan3 = run_panel_core($req3);
 $v3 = $pan3['variants'][0];
@@ -468,7 +473,7 @@ $tiny = ['records' => [['name' => 'wt', 'seq' => $wt], ['name' => 'c', 'seq' => 
          'window' => 5, 'min_region_len' => min_region_len(5), 'v2_min_len' => V2_MIN_LEN,
          'epsilon' => PANEL_EPSILON, 'min_identity' => PANEL_MIN_IDENTITY,
          'peptide_mode' => false,
-         'track_policy' => ['amyloid' => 'calls', 'v2' => 'calls', 'beta' => 'profile_only'],
+         'track_policy' => ['amyloid' => 'calls', 'v2' => 'calls', 'cham' => 'profile_only'],
          'max_records' => 2];
 $caught = '';
 try { run_panel_core($tiny); } catch (Throwable $e) { $caught = $e->getMessage(); }

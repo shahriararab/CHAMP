@@ -13,7 +13,7 @@ single combined score hides which regime a segment belongs to:
 |---|---|
 | **Amyloid-fibril core** | segments forming the cross-β core of an amyloid fibril (β-propensity + hydrophobicity, fitted on WaltzDB hexapeptides) |
 | **Aggregation (prion-aware)** | general aggregation-prone regions in *full-length proteins*, including Q/N-rich prion-like domains that a pure β scale misses — fitted on AmyPro/CPAD-APR; **not validated on short peptides, see below** |
-| **Classic β propensity** | the original single-scale extended-structure propensity, kept for continuity — **thresholded below 15 residues only**, see below |
+| **Chameleon propensity** | rewards residues whose extended-structure propensity is high AND close to their best of helix or coil, so a residue capable of two conformations outranks one that only ever forms strand — **thresholded below 15 residues only**, see below |
 | **Evolutionary (UniRef50)** | adds a UniRef50 evolutionary profile (conservation + profile-averaged β/Q-N) — see below for its coverage limit |
 
 Each track has its own calibrated threshold and its own region list.
@@ -61,11 +61,11 @@ that is protein-level context, not a peptide-scale one. Measured directly from
 the shipped coefficients with zero refitting (`benchmark/LEVEL5_FIXED_MODEL.md`,
 `level5_fixed_model.py`, scored via `chamfinder_v2.py`'s own functions):
 
-| dataset | this track, as shipped | raw β propensity (zero fitted parameters) |
+| dataset | this track, as shipped | raw chameleon propensity (zero fitted parameters) |
 |---|---|---|
-| WaltzDB (peptides) | **AUC 0.54** | AUC 0.83 |
+| WaltzDB (peptides) | **AUC 0.51** | AUC 0.81 |
 
-On a short peptide this track is worse than the single-scale β track it was
+On a short peptide this track is worse than the single-scale chameleon track it was
 meant to complement — submit `KLVFFA` and the amyloid-fibril-core track calls
 the VFF core while this one stays silent across the whole sequence, which reads
 as "amyloid core but not generally aggregation-prone." That reading is
@@ -73,9 +73,9 @@ backwards: this track simply does not apply at peptide length. **For a peptide
 or hexapeptide, read the amyloid-fibril-core track; use this one for full-length
 protein sequences.**
 
-### The β track is not thresholded above the peptide boundary
+### The chameleon track is not thresholded above the peptide boundary
 
-All three thresholds were recalibrated on 2026-08-20 under one protocol
+All three thresholds were recalibrated on 2026-09-02 under one protocol
 (`benchmark/level6_threshold_calibration.py`): 5-fold CV on each track's own
 dataset, scored with the deployed core, threshold taken as the MCC maximum on
 each training fold and applied unchanged to the held-out fold, shipped value the
@@ -84,17 +84,17 @@ GroupKFold by protein.
 
 | track | threshold | held-out MCC | P | R | scope |
 |---|---|---|---|---|---|
-| amyloid-fibril core | **0.3845** | 0.513 | 0.642 | 0.777 | all lengths |
-| aggregation (prion-aware) | **0.7745** | 0.168 | 0.387 | 0.107 | ≥ 15 residues |
-| classic β | **0.4349** | 0.491 | 0.608 | 0.808 | **< 15 residues only** |
+| amyloid-fibril core | **0.4921** | 0.523 | 0.619 | 0.839 | all lengths |
+| aggregation (prion-aware) | **0.7709** | 0.172 | 0.391 | 0.111 | ≥ 15 residues |
+| chameleon | **0.1641** | 0.526 | 0.616 | 0.851 | **< 15 residues only** |
 
-The β track has no protein-level threshold on purpose. At residue level in
+The chameleon track has no protein-level threshold on purpose. At residue level in
 full-length proteins that scale separates annotated aggregation-prone residues at
-AUC 0.498 (AmyPro) and 0.520 (CPAD-APR) — chance — and forcing an MCC optimum on
-residue data sends every fold to 0.9058 with recall 0.003, which is a calibration
+AUC 0.504 (AmyPro) and 0.513 (CPAD-APR) — chance — and forcing an MCC optimum on
+residue data sends every fold to 0.3505 with recall 0.004, which is a calibration
 failure rather than a calibration result. Carrying the peptide-calibrated cut-off
 onto that task would be exactly the domain error the rest of this tool is built to
-avoid, so above the boundary CHAMP draws the β curve, ships it in the CSV and
+avoid, so above the boundary CHAMP draws the chameleon curve, ships it in the CSV and
 JSON, and **makes no calls from it**: no threshold line, no segments, no short
 runs. The UI says *Profile only*.
 
@@ -105,7 +105,7 @@ profile-only one is not. The JSON download distinguishes all three states in
 `applicable:true, thresholded:false`, and `applicable:false`.
 
 A variant of the same protocol that re-estimates the logistic coefficients per
-fold is kept as a diagnostic; its optima (0.7035, 0.7690) are **not** deployment
+fold is kept as a diagnostic; its optima (0.6793, 0.7690) are **not** deployment
 values, because refitting shifts the intercept and the resulting threshold belongs
 to a model other than the one shipped here.
 

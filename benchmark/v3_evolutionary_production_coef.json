@@ -1,6 +1,6 @@
 {
   "channels": [
-    "beta",
+    "cham",
     "hydro",
     "charge",
     "qn",
@@ -10,42 +10,42 @@
     "pssm_qn"
   ],
   "mean": {
-    "beta": 0.085,
+    "cham": -0.0167,
     "hydro": -0.4614,
     "charge": -0.0125,
     "qn": 0.1049,
     "lowcx": 0.5371,
     "cons": 2.3023,
-    "pssm_beta": 0.0857,
+    "pssm_beta": -0.0167,
     "pssm_qn": 0.1033
   },
   "std": {
-    "beta": 0.2046,
+    "cham": 0.1226,
     "hydro": 1.3603,
     "charge": 0.2121,
     "qn": 0.1546,
     "lowcx": 0.0847,
     "cons": 0.8259,
-    "pssm_beta": 0.1618,
+    "pssm_beta": 0.0981,
     "pssm_qn": 0.1081
   },
   "coef": {
-    "beta": 0.2187,
-    "hydro": 0.1588,
-    "charge": 0.0777,
-    "qn": 0.0385,
-    "lowcx": 0.0227,
-    "cons": 0.6721,
-    "pssm_beta": 0.0263,
-    "pssm_qn": 0.5205
+    "cham": 0.2091,
+    "hydro": 0.1656,
+    "charge": 0.0576,
+    "qn": 0.054,
+    "lowcx": 0.0172,
+    "cons": 0.6706,
+    "pssm_beta": 0.0373,
+    "pssm_qn": 0.5192
   },
-  "intercept": -0.3543,
+  "intercept": -0.3534,
   "threshold": 0.76,
-  "threshold_mcc_full_data": 0.2551,
-  "threshold_mcc_full_data_note": "the MCC AT the shipped threshold on full data, NOT an alternative threshold; see benchmark/LEVEL6_EVO_THRESHOLD.md",
-  "threshold_provenance": "5-fold GroupKFold by protein, MCC-optimal on each training fold, mean = 0.7548; shipped 0.76 kept (benchmark/level6_evo_threshold_calibration.py, 2026-08-20)",
+  "threshold_mcc_full_data": 0.2558,
   "fit_on": "AmyPro + CPAD-APR residues (class-balanced), UniRef50 MMseqs profiles",
   "n_proteins": 398,
   "n_residues": 173723,
-  "note": "full-data production refit; out-of-fold validation is in level3.py / level4_headtohead.py, not here (same convention as chamfinder_v2.py's shipped v2 combiner)"
+  "note": "full-data production refit; out-of-fold validation is in level3.py / level4_headtohead.py, not here (same convention as chamfinder_v2.py's shipped v2 combiner) Refit 2026-09-02 under the corrected chameleon propensity scale; the previous fit used the scale that dropped the absolute value in the distance penalty.",
+  "threshold_mcc_full_data_note": "the MCC AT the shipped threshold on full data, NOT an alternative threshold; see benchmark/LEVEL6_EVO_THRESHOLD.md",
+  "threshold_provenance": "5-fold GroupKFold by protein, MCC-optimal on each training fold, mean = 0.7533; shipped 0.76 kept (benchmark/level6_evo_threshold_calibration.py, rerun 2026-09-02 under the corrected chameleon scale). Pooled out-of-fold at 0.76: MCC 0.256, P 0.366, R 0.250."
 }

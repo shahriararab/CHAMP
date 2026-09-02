@@ -95,7 +95,7 @@ const PANEL_EPSILON       = 0.05;
 const PANEL_MIN_IDENTITY  = 0.40;
 /* The evolutionary track is deliberately not run on a panel: it covers only the
    323 benchmark sequences, so it would be unavailable for every construct. */
-const PANEL_TRACKS        = ['amyloid', 'v2', 'beta'];
+const PANEL_TRACKS        = ['amyloid', 'v2', 'cham'];
 
 /* 20 MB. A 10000-record panel of 500-residue constructs is about 5 MB of FASTA
    text, so this leaves room for generous headers and CRLF without letting an
@@ -120,7 +120,7 @@ const EVO_WINDOW   = 5;
    Thresholding a smoothed profile directly lets a single residue that grazes the
    cutoff (one Y at 0.322 against neighbours below 0.31) appear as a "region",
    which is an artefact of the smoothing rather than a prediction: amyloid and
-   beta cores are multi-residue by definition. A run shorter than the smoothing
+   chameleon cores are multi-residue by definition. A run shorter than the smoothing
    window carries no independent evidence, since every value in it was computed
    from overlapping residues.
    The effective floor is max(window, MIN_REGION_LEN), so a 7-residue window
@@ -138,7 +138,7 @@ function min_region_len(int $window): int {
    largest weight, by a factor of three, is on Q/N richness -- which is not
    merely uninformative at peptide length but active ANTI-signal: Q/N alone
    scores AUC 0.374 on WaltzDB hexapeptides, and the combined fixed v2 score
-   scores 0.538 there against 0.829 for the raw beta channel and 0.832 for the
+   scores 0.513 there against 0.808 for the raw chameleon channel and 0.817 for the
    amyloid-fibril-core track (benchmark/LEVEL5_FIXED_MODEL.md).
    So below this length the track is reported as NOT APPLICABLE rather than as a
    number that is worse than the single scale it was meant to improve on.
@@ -156,23 +156,23 @@ define('V2_MIN_LEN', max(1, (int)(getenv('CHAMP_V2_MIN_LEN') ?: 15)));
    say and is dropped from the chart entirely; here the curve is still drawn and
    still downloadable, and only the segment calls are withheld.
 
-   The beta track is the case. Its threshold is calibrated on WaltzDB peptides
-   (held-out MCC 0.491). At residue level in full-length proteins the same scale
-   scores AUC 0.498 on AmyPro and 0.520 on CPAD-APR -- chance -- so there is no
-   threshold to calibrate: forcing an MCC optimum on residue data sends every
-   fold to 0.9058 with recall 0.003, which is a calibration failure rather than a
+   The chameleon track is the case. Its threshold is calibrated on WaltzDB
+   peptides (held-out MCC 0.526). At residue level in full-length proteins the
+   same scale scores AUC 0.504 on AmyPro and 0.513 on CPAD-APR -- chance -- so
+   there is no threshold to calibrate: forcing an MCC optimum on residue data
+   sends every fold to 0.3505 with recall 0.004, which is a calibration failure rather than a
    calibration result. Rather than transport a peptide-calibrated decision
    boundary onto a task where the scale has no discriminative power, CHAMP
-   reports the beta profile above the peptide boundary as a descriptive sequence
+   reports the chameleon profile above the peptide boundary as a descriptive sequence
    property and makes no calls from it. */
 function track_profile_only(string $key, array $d): ?array {
-    if ($key === 'beta' && (int)($d['n'] ?? 0) >= V2_MIN_LEN) {
+    if ($key === 'cham' && (int)($d['n'] ?? 0) >= V2_MIN_LEN) {
         return [
             'head'    => 'Profile only',
             'why'     => 'no calibrated threshold above ' . (V2_MIN_LEN - 1) . ' residues',
-            'explain' => 'The β threshold is calibrated on peptides. On full-length '
+            'explain' => 'The chameleon threshold is calibrated on peptides. On full-length '
                        . 'proteins this scale separates annotated aggregation-prone '
-                       . 'residues at close to chance (AUC 0.50-0.52), so no threshold '
+                       . 'residues at close to chance (AUC 0.50-0.51), so no threshold '
                        . 'can be calibrated for it here and none is applied. The curve '
                        . 'is still shown and the raw values are in the CSV and JSON '
                        . 'downloads - read it as a descriptive propensity along the '
@@ -205,7 +205,7 @@ function track_unavailable(string $key, array $d): ?array {
             'explain' => 'This track is fitted on full-length proteins and is not validated at peptide '
                        . 'length. Its dominant channel is Q/N richness, which is anti-correlated with '
                        . 'amyloid propensity in short peptides, so at ' . V2_MIN_LEN . ' residues or '
-                       . 'fewer it scores worse than the plain β scale and would under-call a genuine '
+                       . 'fewer it scores worse than the plain chameleon scale and would under-call a genuine '
                        . 'amyloid core. For a peptide, read the amyloid-fibril-core track. The raw '
                        . 'score is still in the CSV and JSON downloads.',
         ];
@@ -293,7 +293,7 @@ const TRACKS = [
         'region' => 'amyloid_regions',
         'thresh' => 'amyloid_threshold',
         'colour' => '#d55e00',   // Okabe-Ito vermillion
-        'blurb'  => 'Segments predicted to form the cross-β core of an amyloid fibril. Driven by β-propensity and hydrophobicity; fitted on WaltzDB hexapeptides.',
+        'blurb'  => 'Segments predicted to form the cross-β core of an amyloid fibril. Driven by chameleon propensity and hydrophobicity; fitted on WaltzDB hexapeptides.',
     ],
     'v2' => [
         'label'  => 'Aggregation (prion-aware)',
@@ -303,22 +303,22 @@ const TRACKS = [
         'colour' => '#0072b2',   // Okabe-Ito blue
         // Domain of validity stated explicitly because it is NARROWER than the
         // label suggests: fitted on full-length AmyPro/CPAD-APR proteins, this
-        // track is worse than the raw β scale on short peptides (AUC 0.54 vs
-        // 0.83 on WaltzDB — see benchmark/LEVEL5_FIXED_MODEL.md) because its
+        // track is worse than the raw chameleon scale on short peptides (AUC 0.51 vs
+        // 0.81 on WaltzDB — see benchmark/LEVEL5_FIXED_MODEL.md) because its
         // largest weight is Q/N richness, which is anti-signal at peptide
         // length. Without this sentence, a peptide submission shows the
         // amyloid-fibril-core track firing and this one silent, which reads as
         // "amyloid core but not generally aggregation-prone" -- the opposite of
         // what is true (this track simply does not apply at that length).
-        'blurb'  => 'General aggregation-prone regions in full-length proteins, including Q/N-rich prion-like domains that a pure β scale misses. Fitted on AmyPro/CPAD-APR (protein-level APR/prion regime). For a short peptide or hexapeptide, use the amyloid-fibril-core track above instead. Not validated at that length and reported as not applicable below ' . V2_MIN_LEN . ' residues.',
+        'blurb'  => 'General aggregation-prone regions in full-length proteins, including Q/N-rich prion-like domains that a single propensity scale misses. Fitted on AmyPro/CPAD-APR (protein-level APR/prion regime). For a short peptide or hexapeptide, use the amyloid-fibril-core track above instead. Not validated at that length and reported as not applicable below ' . V2_MIN_LEN . ' residues.',
     ],
-    'beta' => [
-        'label'  => 'Classic β propensity',
-        'score'  => 'beta_profile',
-        'region' => 'beta_regions',
-        'thresh' => 'beta_threshold',
+    'cham' => [
+        'label'  => 'Chameleon propensity',
+        'score'  => 'cham_profile',
+        'region' => 'cham_regions',
+        'thresh' => 'cham_threshold',
         'colour' => '#009e73',   // Okabe-Ito bluish green
-        'blurb'  => 'The original single-scale extended-structure (β) propensity, kept for continuity with earlier results.',
+        'blurb'  => 'Rewards residues whose extended-structure propensity is high AND close to their best of helix or coil, so a residue capable of two conformations outranks one that only ever forms strand. This is what the track is for: it bolds structurally ambiguous — chameleon — segments, not every β-prone one.',
     ],
     'evolutionary' => [
         'label'  => 'Evolutionary (UniRef50)',
@@ -326,7 +326,7 @@ const TRACKS = [
         'region' => 'evolutionary_regions',
         'thresh' => 'evolutionary_threshold',
         'colour' => '#cc79a7',   // Okabe-Ito reddish purple
-        'blurb'  => 'Adds a UniRef50 evolutionary profile (conservation + profile-averaged β/Q-N) to the five physicochemical channels. Only available for the 323 sequences used in the CHAMP benchmark: a live search against UniRef50 takes minutes, not seconds, so it cannot run per-request for an arbitrary sequence yet.',
+        'blurb'  => 'Adds a UniRef50 evolutionary profile (conservation + profile-averaged chameleon/Q-N) to the five physicochemical channels. Only available for the 323 sequences used in the CHAMP benchmark: a live search against UniRef50 takes minutes, not seconds, so it cannot run per-request for an arbitrary sequence yet.',
     ],
 ];
 
@@ -577,7 +577,7 @@ function run_json_core(array $argv, array $request, int $timeout): array {
  * Best-effort run of the OPTIONAL evolutionary core. Unlike run_core(), this
  * NEVER throws: a missing interpreter, a missing champ_evolutionary.py, a
  * timeout, or a coverage miss are all just "this track is not available", not a
- * failure of the main analysis. The three primary tracks (amyloid/v2/beta) must
+ * failure of the main analysis. The three primary tracks (amyloid/v2/cham) must
  * always be served even if this one cannot be.
  */
 function run_evo_core(string $sequence): array {
@@ -1494,7 +1494,7 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
     <?php endforeach; ?>
   </div>
   <p class="muted" style="margin:12px 0 0">A threshold crossing is only called a <strong>segment</strong> if it spans at
-  least the smoothing window (minimum <?= MIN_REGION_LEN ?> residues). Amyloid and β cores are multi-residue, so isolated
+  least the smoothing window (minimum <?= MIN_REGION_LEN ?> residues). Amyloid and chameleon cores are multi-residue, so isolated
   single-residue crossings are smoothing artefacts. Shorter runs are still shown, greyed, and the raw per-residue
   profile is never filtered.</p>
   <details>
@@ -2932,7 +2932,7 @@ $h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8');
       <div class="pt-foot-brand">
         <img src="/proteus_logo.png" alt="PROTEUS" />
         <p>CHAMP is a sequence-based multi-track predictor for amyloid-fibril cores, prion-aware
-           aggregation and beta propensity. Part of PROTEUS, supported by the Lewis Lab at the
+           aggregation and chameleon propensity. Part of PROTEUS, supported by the Lewis Lab at the
            University of Georgia.</p>
       </div>
       <div class="pt-foot-col">

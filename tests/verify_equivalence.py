@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
-"""Provenance test: prove the current core differs from the original ChamFinder
-script ONLY in the five ways documented in the README.
+"""Provenance test: prove the current core's ALGORITHM differs from the original
+ChamFinder script only in the five ways documented in the README.
+
+The propensity SCALE is a separate, later change (2026-08-24) and is deliberately
+outside what this test covers: `P` below is the legacy scale, used only to emulate
+legacy behaviour and check that emulation against the real legacy script. Nothing
+here asserts that the current core and the legacy script agree numerically -- since
+the scale correction they do not, and should not.
 
 The original script is not redistributed here. Point this test at your own copy:
 

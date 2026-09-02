@@ -8,7 +8,7 @@ cross-validation (no leakage). Goal: keep peptide-level strength AND close the
 functional-prion / Q-N regime where all four beta-paradigm tools failed.
 
 Channels (windowed, window 5; exact / first-principles scales):
-  beta   : ChamFinder extended-structure propensity (chamfinder.py PROPENSITY)
+  cham   : chameleon propensity (chamfinder.py PROPENSITY)
   hydro  : Kyte-Doolittle hydropathy (canonical)
   charge : signed net charge (D,E -1; K,R +1; H +0.1)
   qn     : Gln+Asn fraction  (prion-like / Q-N richness)
@@ -34,7 +34,7 @@ KD = {'I':4.5,'V':4.2,'L':3.8,'F':2.8,'C':2.5,'M':1.9,'A':1.8,'G':-0.4,'T':-0.7,
       'S':-0.8,'W':-0.9,'Y':-1.3,'P':-1.6,'H':-3.2,'E':-3.5,'Q':-3.5,'D':-3.5,
       'N':-3.5,'K':-3.9,'R':-4.5}
 CHG = {'D':-1.0,'E':-1.0,'K':1.0,'R':1.0,'H':0.1}
-CHANNELS = ["beta", "hydro", "charge", "qn", "lowcx"]
+CHANNELS = ["cham", "hydro", "charge", "qn", "lowcx"]
 WIN = 5
 
 
@@ -45,13 +45,13 @@ def _win_mean(vals, i, half, n):
 
 def profiles(seq):
     n = len(seq); half = WIN // 2
-    beta = [BETA[c] for c in seq]
+    cham = [BETA[c] for c in seq]
     hyd = [KD[c] for c in seq]
     chg = [CHG.get(c, 0.0) for c in seq]
     qn = [1.0 if c in "QN" else 0.0 for c in seq]
-    P = {"beta": [], "hydro": [], "charge": [], "qn": [], "lowcx": []}
+    P = {"cham": [], "hydro": [], "charge": [], "qn": [], "lowcx": []}
     for i in range(n):
-        P["beta"].append(_win_mean(beta, i, half, n))
+        P["cham"].append(_win_mean(cham, i, half, n))
         P["hydro"].append(_win_mean(hyd, i, half, n))
         P["charge"].append(_win_mean(chg, i, half, n))
         P["qn"].append(_win_mean(qn, i, half, n))
@@ -142,15 +142,15 @@ def eval_residue(path, amypro_json=None):
         classes = [cls.get(recs[g][0], "unknown") for g in grp]
         byc = {}
         for lab, pr, cl, xb, xq in zip(y, oof, classes, X[:, 0], X[:, 3]):
-            d = byc.setdefault(cl, {"y": [], "v2": [], "beta": [], "qn": []})
-            d["y"].append(lab); d["v2"].append(pr); d["beta"].append(xb); d["qn"].append(xq)
+            d = byc.setdefault(cl, {"y": [], "v2": [], "cham": [], "qn": []})
+            d["y"].append(lab); d["v2"].append(pr); d["cham"].append(xb); d["qn"].append(xq)
         strat = {}
         for cl, d in byc.items():
             if len(set(d["y"])) < 2:
                 continue
             strat[cl] = {"n_res": len(d["y"]), "positives": int(sum(d["y"])),
                          "v2_AUC": auc(d["y"], d["v2"]),
-                         "beta_only_AUC": auc(d["y"], d["beta"]),
+                         "beta_only_AUC": auc(d["y"], d["cham"]),
                          "qn_only_AUC": auc(d["y"], d["qn"])}
         out["amypro_by_class"] = dict(sorted(strat.items(), key=lambda kv: -(kv[1]["v2_AUC"] or 0)))
     return out
@@ -158,7 +158,7 @@ def eval_residue(path, amypro_json=None):
 
 def main():
     d = os.path.join(HERE, "data")
-    amj = "/mnt/user-data/uploads/ChamFinder/benchmark/amypro/amypro.json"
+    amj = os.path.join(HERE, "amypro", "amypro.json")
     R = {"peptide": {}, "residue": {}}
     for t, f in [("waltzdb", "waltzdb.csv"), ("cpad_all", "cpad_peptides.csv"),
                  ("cpad_waltzdb_independent", "cpad_peptides_nowaltz.csv")]:

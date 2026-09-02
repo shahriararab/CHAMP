@@ -21,14 +21,14 @@ Contract:
             "v2_min_len":15,         # prion-track domain floor, likewise
             "epsilon":0.05,          # smallest score change worth reporting
             "min_identity":0.4,      # below this a record is not comparable
-            "track_policy":{"amyloid":"calls","v2":"calls","beta":"profile_only"},
+            "track_policy":{"amyloid":"calls","v2":"calls","cham":"profile_only"},
             "alignment_out":"/path/alignment.fasta"}   # optional
   stdout : the panel result, or {"error": "..."}
 
 WHY THE POLICY COMES IN RATHER THAN BEING DECIDED HERE
 chamfinder_v2.py emits raw profiles and raw regions and nothing else; the rules
 that decide which of those may be READ as calls (the segment length floor, the
-prion track's length domain, the beta track being profile-only on proteins) live
+prion track's length domain, the chameleon track being profile-only on proteins) live
 in the web layer on purpose, and are documented there. Re-deriving them here
 would put the same policy in two places, where they would drift. They arrive as
 parameters instead, and this file only obeys them.
@@ -69,8 +69,8 @@ TRACKS = {
                 "thresh": "amyloid_threshold", "peptide": "peptide_amyloid_score"},
     "v2":      {"score": "v2_score", "region": "v2_regions",
                 "thresh": "v2_threshold", "peptide": "peptide_v2_score"},
-    "beta":    {"score": "beta_profile", "region": "beta_regions",
-                "thresh": "beta_threshold", "peptide": None},
+    "cham":    {"score": "cham_profile", "region": "cham_regions",
+                "thresh": "cham_threshold", "peptide": None},
 }
 
 # Ceilings for a single panel. These are DEFAULTS: champ.php owns the policy and
@@ -432,7 +432,7 @@ def compare_track(key, wt_res, var_res, mapping, min_len, eps, policy, peptide_m
         return out
 
     if policy == "profile_only":
-        # The beta track has no calibrated threshold on proteins, so it has no
+        # The chameleon track has no calibrated threshold on proteins, so it has no
         # calls to gain or lose. It is compared on the profile alone, which is
         # the same thing the single-sequence page does with it.
         out["verdict"] = ("score_shift" if out["max_abs_delta"] >= eps
